@@ -400,6 +400,8 @@ def supervisor(tmp_path, monkeypatch):
 
     monkeypatch.setattr(launcher.Child, "start", fake_start)
     # Never signal real process groups from a FakeProc.
+    # FakeProc.pid is 1: on POSIX, killpg(1, SIGKILL) kills every process the user owns.
+    monkeypatch.setattr(launcher.os, "killpg", lambda *args: None, raising=False)
     monkeypatch.setattr(launcher.Child, "request_stop", lambda child: child.proc.terminate() or True)
     monkeypatch.setattr(launcher.Child, "kill_tree", lambda child: child.proc.kill())
     monkeypatch.setattr(launcher.Supervisor, "current_head", lambda self: "b" * 40)
