@@ -82,13 +82,13 @@ LEO_DETAIL = {"title": "Leo", "runtime": 164, "genres": [{"name": "Action"}, {"n
 def test_subject_exact_title_and_majority_year():
     results = [_f(1, "Leo 2023 Tamil 1080p mkv"), _f(2, "Leo.2023.Telugu.720p.mkv"),
                _f(3, "Leo 2023 Hindi 480p"), _f(4, "Leo Tamil srt", 10)]
-    assert flt._card_subject(results, "leo") == ("Leo", "2023", "movie")
+    assert flt._card_subject(results, "leo") == ("Leo", "2023", "movie", ("hi", "ta", "te"))
 
 
 def test_subject_uses_query_year_and_rejects_conflicts():
     no_year = [_f(1, "Leo Tamil 1080p"), _f(2, "Leo Telugu 720p")]
     assert flt._card_subject(no_year, "leo") is None  # year missing
-    assert flt._card_subject(no_year, "leo 2023") == ("Leo", "2023", "movie")
+    assert flt._card_subject(no_year, "leo 2023") == ("Leo", "2023", "movie", ("ta", "te"))
     with_year = [_f(1, "Leo 2023 Tamil 1080p"), _f(2, "Leo 2023 Telugu 720p")]
     assert flt._card_subject(with_year, "leo 2021") is None  # query and files disagree
 
@@ -103,25 +103,25 @@ def test_subject_rejects_tied_years_and_no_dominant_title():
 
 def test_subject_numeric_title_is_not_read_as_query_year():
     results = [_f(1, "1917 2019 1080p"), _f(2, "1917 (2019) 720p")]
-    assert flt._card_subject(results, "1917") == ("1917", "2019", "movie")
+    assert flt._card_subject(results, "1917") == ("1917", "2019", "movie", ())
 
 
 def test_subject_series_uses_tv():
     results = [_f(i, f"Dark 2017 S01E0{i} 720p") for i in range(1, 4)]
-    assert flt._card_subject(results, "dark s01") == ("Dark", "2017", "tv")
+    assert flt._card_subject(results, "dark s01") == ("Dark", "2017", "tv", ())
 
 
 def test_subject_query_title_must_equal_dominant_title():
     kgf1 = [_f(i, f"KGF Chapter 1 2018 Tamil {q}") for i, q in enumerate(("1080p", "720p", "480p"))]
     assert flt._card_subject(kgf1, "kgf chapter 2") is None
-    assert flt._card_subject(kgf1, "kgf chapter 1") == ("KGF Chapter 1", "2018", "movie")
+    assert flt._card_subject(kgf1, "kgf chapter 1") == ("KGF Chapter 1", "2018", "movie", ("ta",))
     drishyam = [_f(i, f"Drishyam 2013 Malayalam {q}") for i, q in enumerate(("1080p", "720p"))]
     assert flt._card_subject(drishyam, "drishyam 2") is None
     premalu = [_f(1, "Premalu 2024 Malayalam 1080p"), _f(2, "Premalu 2024 Malayalam 720p")]
     assert flt._card_subject(premalu, "premam") is None
     # language, quality, year and season words in the query are not title words
     leo = [_f(1, "Leo 2023 Tamil 1080p"), _f(2, "Leo 2023 Telugu 720p")]
-    assert flt._card_subject(leo, "leo tamil 1080p 2023") == ("Leo", "2023", "movie")
+    assert flt._card_subject(leo, "leo tamil 1080p 2023") == ("Leo", "2023", "movie", ("ta", "te"))
     assert flt._card_subject(leo, "leo movie") is None
 
 
@@ -139,7 +139,7 @@ def test_subject_any_year_conflict_gives_no_card():
 def test_subject_year_must_cover_half_the_files_or_come_from_query():
     vikram = [_f(i, "Vikram Tamil 720p") for i in range(9)] + [_f(9, "Vikram 1986 Tamil 720p")]
     assert flt._card_subject(vikram, "vikram") is None
-    assert flt._card_subject(vikram, "vikram 1986") == ("Vikram", "1986", "movie")
+    assert flt._card_subject(vikram, "vikram 1986") == ("Vikram", "1986", "movie", ("ta",))
 
 
 # ── 1. accuracy rule: TMDB match ─────────────────────────────────────────────
