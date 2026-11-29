@@ -43,6 +43,7 @@ from plugins.workload import (
 from plugins.telegram_retry import DELIVERY_RETRY, INTERACTIVE_RETRY, telegram_call
 from plugins.task_supervisor import TaskConflict, supervisor
 from plugins import ui_text
+from plugins.title_prefix import strip_title_prefix
 import tmdb
 from utils import (
     _no_preview,
@@ -277,6 +278,9 @@ def _display_title(filename: str) -> tuple:
     # "2012" is never itself wrapped in its own parens).
     paren_match = _PAREN_YEAR_RE.search(name)
     paren_year = paren_match.group(1) if paren_match else None
+    # Uploader/channel junk in front of the title ("MM", "NewRelease",
+    # "Hotstar Tamil", "[Channel]") is not part of it.
+    name = strip_title_prefix(name, _is_metadata_word)
 
     # Strip every complete bracket group (site tags like [TamilMV], the
     # year annotation just captured above, etc.) — replace with a space,
@@ -1059,12 +1063,14 @@ def _query_title_keys(query: str | None, title: str):
 
 
 def _card_subject(results: list, query: str | None):
-    """``(title, year, kind)`` for the DM card, or None unless it is certain.
+    """``(title, year, kind, langs)`` for the DM card, or None unless certain.
 
     The dominant title (at least half of the video files, no tie, not also
     present as the other kind) must equal the query's own title. All dated
     files of it must carry one year, and that year must be on at least half
-    of them or come from the query; anything else means no card."""
+    of them or come from the query; anything else means no card. ``langs``
+    are the TMDB language codes of that title's files, so a Tamil file picks
+    the Tamil-original film when several same-title entries share the year."""
     entries = []
     for file_doc in results:
         if _is_subtitle(file_doc):
@@ -1080,10 +1086,12 @@ def _card_subject(results: list, query: str | None):
             kind = "movie"
         key = tmdb.normalize_title(title)
         if key:
-            entries.append((key, kind, title, year))
+            langs = {tmdb.LANGUAGE_CODES[lang] for lang in _file_languages(name)
+                     if lang in tmdb.LANGUAGE_CODES}
+            entries.append((key, kind, title, year, langs))
     if not entries:
         return None
-    ranked = Counter((key, kind) for key, kind, _, _ in entries).most_common(2)
+    ranked = Counter(entry[:2] for entry in entries).most_common(2)
     (key, kind), top = ranked[0]
     if (len(ranked) > 1 and ranked[1][1] == top) or top * 2 < len(entries):
         return None
@@ -1098,13 +1106,14 @@ def _card_subject(results: list, query: str | None):
     if len(years) > 1:
         return None  # e.g. Drishyam 2013 and its 2015 remake
     file_year = next(iter(years), None)
+    langs = tuple(sorted(set().union(*(entry[4] for entry in mine))))
     if query_year:
         if file_year and file_year != query_year:
             return None
-        return title, query_year, kind
+        return title, query_year, kind, langs
     if not file_year or years[file_year] * 2 < len(mine):
         return None  # one dated file among many undated ones proves nothing
-    return title, file_year, kind
+    return title, file_year, kind, langs
 
 
 async def _lookup_results_card(results: list, query: str | None):
