@@ -1,4 +1,4 @@
-"""Bot side of the Movie Hub mini app: send jobs and the menu button.
+"""Bot side of the Zev Movies mini app: send jobs and the menu button.
 
 webapp/server.py writes one job per Send tap to the ops collection
 ``webapp_send_jobs``: ``{_id, user_id, file_ids, created_at, state: "queued",

@@ -9,7 +9,7 @@ def test_start_text_layout():
     text = u.start_text("Alex", 1_130_509)
     lines = text.split("\n")
     assert lines[0] == f"🌟 <b>{u.bold('Welcome')} Alex,</b>"
-    assert lines[1].startswith("🎬 <b>") and u.bold("Movie Hub") in lines[1]
+    assert lines[1].startswith("🎬 <b>") and u.bold(u.BRAND) in lines[1]
     assert lines[2] == "" and lines[3] == u.BOX_TOP and lines[8] == u.BOX_BOTTOM and lines[9] == ""
     assert [line[0] for line in lines[4:8]] == ["🔎", "🌐", "📥", "📚"]
     assert lines[7] == "📚 " + u.sans("1,130,509") + " " + u.sans("files ready")

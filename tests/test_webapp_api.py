@@ -1,4 +1,4 @@
-"""Movie Hub mini app API: initData auth, routes, grouping, posters, send jobs, tunnel."""
+"""Zev Movies mini app API: initData auth, routes, grouping, posters, send jobs, tunnel."""
 
 import hashlib
 import hmac
@@ -177,7 +177,7 @@ async def test_static_page_loads_without_auth():
     client = await _client(FakeStore())
     try:
         resp = await client.get("/")
-        assert resp.status == 200 and "Movie Hub" in await resp.text()
+        assert resp.status == 200 and "Zev Movies" in await resp.text()
         assert (await client.get("/index.html")).status == 200
     finally:
         await client.close()

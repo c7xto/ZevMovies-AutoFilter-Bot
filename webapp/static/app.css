@@ -132,7 +132,7 @@ h2 { margin: 0; font-size: 17px; }
 }
 .ph span.long { font-size: 10px; letter-spacing: .02em; }
 .ph::after {
-  content: "MOVIE HUB"; position: absolute; left: 0; right: 0; bottom: 8px;
+  content: "ZEV MOVIES"; position: absolute; left: 0; right: 0; bottom: 8px;
   font: 700 8px/1 var(--mono); letter-spacing: .25em; color: rgba(245,197,66,.55); text-align: center;
 }
 

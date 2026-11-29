@@ -1,1 +1,1 @@
-"""Movie Hub Telegram mini app (aiohttp server + quick-tunnel runner)."""
+"""Zev Movies Telegram mini app (aiohttp server + quick-tunnel runner)."""

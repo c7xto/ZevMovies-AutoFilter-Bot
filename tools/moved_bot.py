@@ -100,7 +100,7 @@ class NewBot:
 
 
 def brand() -> str:
-    return os.getenv("BOT_NAME", "").strip() or "Movie Hub"
+    return os.getenv("BOT_NAME", "").strip() or "Zev Movies"
 
 
 def announcement(old: str, new: NewBot) -> str:

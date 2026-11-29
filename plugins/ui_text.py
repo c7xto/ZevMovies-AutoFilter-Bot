@@ -1,4 +1,4 @@
-"""User-facing strings and the Unicode "fancy font" helper (Movie Hub style).
+"""User-facing strings and the Unicode "fancy font" helper (Zev Movies style).
 
 Plain data and small functions: no I/O, no config reads (the brand name comes
 from the BOT_NAME environment variable once, at import). Every function that
@@ -11,7 +11,7 @@ import os
 import re
 import unicodedata
 
-BRAND = os.getenv("BOT_NAME", "").strip() or "Movie Hub"
+BRAND = os.getenv("BOT_NAME", "").strip() or "Zev Movies"
 
 # ── Fancy fonts ───────────────────────────────────────────────────────────
 _BOLD_UPPER, _BOLD_LOWER, _BOLD_DIGIT = 0x1D5D4, 0x1D5EE, 0x1D7EC

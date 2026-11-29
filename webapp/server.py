@@ -1,4 +1,4 @@
-"""Movie Hub mini app server.
+"""Zev Movies mini app server.
 
 Every ``/api`` route requires Telegram WebApp ``initData`` except
 ``/api/diag`` (a small client beacon that is only logged); the static page
