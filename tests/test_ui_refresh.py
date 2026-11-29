@@ -57,9 +57,10 @@ def test_overlapping_admin_features_have_one_clear_name_and_entry_point():
     assert "Public Updates" not in source
     assert "Announcement Channel" not in source
     assert "File Captions" not in source
-    assert '(\"📰 New Releases Channel\", \"releases_channel_menu\")' in source
-    assert '(\"🎫 Request Inbox\", \"edit_requestchannel\")' in source
-    assert '(\"💬 Request Group\", \"edit_maingroup\")' in source
+    # One Channels list owns every channel role (rebuilt admin panel).
+    assert '"rel": "📰 New Releases"' in source
+    assert '"inbox": "🎫 Request Inbox"' in source
+    assert '"grp": "💬 Request group link"' in source
 
 
 def test_cached_media_delivery_has_one_shared_implementation():

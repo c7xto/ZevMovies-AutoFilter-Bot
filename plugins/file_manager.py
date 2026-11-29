@@ -1,22 +1,23 @@
-import os
 import hashlib
 import logging
+import re
+import secrets
 import time
 from dotenv import load_dotenv
-from pyrogram import Client, filters
+from pyrogram import Client, ContinuePropagation, StopPropagation, filters
+from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message, InlineKeyboardButton, CallbackQuery
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from pyrogram.enums import ParseMode
 from database.db import db
-from database.shard_router import CAPACITY_LIMIT_MB
 from database.local_state import local_state
-from plugins.state import get_state, get_state_context, set_state, clear_state
+from plugins.state import clear_state, get_state
 from plugins.task_supervisor import TaskConflict, supervisor
 from plugins.callbacks import answer_callback_safely
 from plugins.workload import background_turn
+from plugins.admin_ui import LIBRARY, back_btn, next_btn, open_prompt, screen
 from plugins.ui_helpers import (
     begin_prompt,
-    cancel_button,
     delete_prompt_input,
     finish_prompt,
     restore_prompt,
@@ -27,9 +28,7 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-_BACK_BTN = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("‹ File Manager", callback_data="file_manager_menu")]]
-)
+_BACK_BTN = screen([], back=LIBRARY)
 
 _DUPLICATE_REPORT_TTL = 30 * 60
 
@@ -44,39 +43,6 @@ async def _set_duplicate_report(admin_id: int, report: dict):
 
 async def _clear_duplicate_report(admin_id: int):
     await local_state.delete("duplicate-report", admin_id)
-
-
-# ── FILE MANAGER MENU ─────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^file_manager_menu$") & filters.user(ADMIN_ID))
-async def file_manager_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await clear_state(callback.from_user.id)
-    total_files = await db.get_total_files()
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("🔎 Find Files", callback_data="fm_search"),
-                InlineKeyboardButton("🧬 Duplicates", callback_data="fm_duplicates"),
-            ],
-            [
-                InlineKeyboardButton("🧹 Pattern Cleanup", callback_data="fm_bulkdelete"),
-                InlineKeyboardButton("⚡ CAM Cleanup", callback_data="fm_quickpurgecam"),
-            ],
-            [InlineKeyboardButton("📋 Missing Requests", callback_data="fm_missing")],
-            [InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")],
-        ]
-    )
-    text = (
-        "🗂 **File Manager**\n\n"
-        f"📚 `{total_files:,}` indexed files\n"
-        "Search, repair and clean your library safely."
-    )
-    try:
-        await callback.message.edit_text(text, reply_markup=markup)
-    except Exception:
-        await callback.message.reply_text(text, reply_markup=markup)
 
 
 # ── SEARCH & DELETE ───────────────────────────────────────────────────────────
@@ -143,14 +109,12 @@ async def _do_file_search(client, message_obj, query):
 
 @Client.on_callback_query(filters.regex(r"^fm_del#") & filters.user(ADMIN_ID))
 async def fm_delete_file(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+    await answer_callback_safely(callback, "Deleting…")
     obj_id = callback.data.split("#")[1]
-    deleted = await db.delete_file_by_obj_id(obj_id)
-    if deleted:
-        await answer_callback_safely(callback, "✅ File deleted from database.", show_alert=True)
+    if await db.delete_file_by_obj_id(obj_id):
         await callback.message.delete()
     else:
-        await answer_callback_safely(callback, "❌ File not found — may already be deleted.", show_alert=True)
+        await callback.message.edit_text("❌ File not found — it may already be deleted.")
 
 
 # ── RENAME ────────────────────────────────────────────────────────────────────
@@ -165,15 +129,6 @@ async def fm_rename_prompt(client: Client, callback: CallbackQuery):
         f"✏️ **Edit Search Name**\n\nFile ID: `{obj_id}`\n\n"
         "Send the new name used by search and result labels. This does not rename "
         "the Telegram file users download.",
-    )
-
-
-@Client.on_callback_query(filters.regex(r"^fm_editname$") & filters.user(ADMIN_ID))
-async def fm_editname_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(
-        callback,
-        "fm_editname_id",
-        "✏️ **Edit Search Name**\n\nSend the **File Object ID** from a file search result.",
     )
 
 
@@ -217,24 +172,6 @@ async def fm_dupes_page(client: Client, callback: CallbackQuery):
     await _show_dupes_page(callback, report, page=page)
 
 
-@Client.on_callback_query(filters.regex(r"^fm_dupe_review#") & filters.user(ADMIN_ID))
-async def fm_review_duplicate_group(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(
-        callback,
-        "Yellow matches are never deleted because metadata alone is not proof.",
-        show_alert=True,
-    )
-
-
-@Client.on_callback_query(filters.regex(r"^fm_dupe_delete#") & filters.user(ADMIN_ID))
-async def fm_delete_duplicate_group(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(
-        callback,
-        "Use verified exact cleanup. Yellow matches remain protected.",
-        show_alert=True,
-    )
-
-
 @Client.on_callback_query(filters.regex(r"^fm_dupes_cleanup$") & filters.user(ADMIN_ID))
 async def fm_verified_cleanup_prompt(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback)
@@ -269,7 +206,7 @@ async def fm_verified_cleanup_prompt(client: Client, callback: CallbackQuery):
                         callback_data="fm_dupes_cleanup_confirm",
                     )
                 ],
-                [InlineKeyboardButton("‹ Cancel", callback_data="file_manager_menu")],
+                [back_btn(LIBRARY)],
             ]
         ),
     )
@@ -482,9 +419,9 @@ async def _show_dupes_page(msg_or_callback, report, page=0):
     # Pagination
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"fm_dupes_page#{page - 1}"))
+        nav.append(back_btn(f"fm_dupes_page#{page - 1}", "Prev"))
     if end < total:
-        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"fm_dupes_page#{page + 1}"))
+        nav.append(next_btn("Next ▶", f"fm_dupes_page#{page + 1}"))
     if nav:
         buttons.append(nav)
 
@@ -498,9 +435,7 @@ async def _show_dupes_page(msg_or_callback, report, page=0):
             ]
         )
 
-    buttons.append(
-        [InlineKeyboardButton("‹ File Manager", callback_data="file_manager_menu")]
-    )
+    buttons.append([back_btn(LIBRARY)])
 
     try:
         if hasattr(msg_or_callback, "edit_text"):
@@ -511,188 +446,112 @@ async def _show_dupes_page(msg_or_callback, report, page=0):
         pass
 
 
-@Client.on_callback_query(filters.regex(r"^fm_delete_all_dupes$") & filters.user(ADMIN_ID))
-async def fm_review_all_duplicates(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(
-        callback,
-        "Deletion is disabled in report-only mode. No files were changed.",
-        show_alert=True,
+# ── KEYWORD CLEANUP ───────────────────────────────────────────────────────────
+# The admin's text is searched as a literal keyword (re.escape), never as a raw
+# regex. The preview stores the exact pattern server-side under a short random
+# id; buttons carry only that id, so no user text ever enters callback data.
+
+_PATTERN_NS = "fm-pattern"
+_PATTERN_TTL = 10 * 60
+CAM_PRESET = r"cam|predvd|hdcam|tsrip|1xbet"
+CAM_LABEL = "CAM / PreDVD / HDCAM / TSRip / 1xBet"
+
+
+def keyword_pattern(text: str) -> str:
+    return re.escape(text.strip())
+
+
+async def store_pattern(admin_id: int, pattern: str, label: str, count: int) -> str:
+    key = secrets.token_hex(4)
+    await local_state.set_json(
+        _PATTERN_NS, key, {"admin": admin_id, "pattern": pattern, "label": label, "count": count}, _PATTERN_TTL
     )
+    return key
 
 
-@Client.on_callback_query(filters.regex(r"^fm_delete_all_dupes_confirm$") & filters.user(ADMIN_ID))
-async def fm_delete_all_dupes(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(
-        callback,
-        "Deletion is disabled in report-only mode. No files were changed.",
-        show_alert=True,
+def _preview(label: str, count: int, key: str):
+    text = (
+        "🧹 <b>Keyword cleanup • preview</b>\n\n"
+        f"Matches: <code>{_html(label)}</code>\n"
+        f"Files that would be removed from the database: <b>{count:,}</b>\n\n"
+        "Telegram channel posts are not touched. Delete these rows?"
     )
+    markup = screen(
+        [[InlineKeyboardButton(f"🗑 Delete {count:,} files", callback_data=f"fm_bulkconfirm#{key}")]],
+        back=LIBRARY,
+    )
+    return text, markup
 
 
-# ── BULK DELETE BY PATTERN ────────────────────────────────────────────────────
+async def _pattern_preview(admin_id: int, pattern: str, label: str):
+    count = await db.count_by_pattern(pattern)
+    if count == 0:
+        return f"✅ No files match <code>{_html(label)}</code>. Nothing to delete.", _BACK_BTN
+    return _preview(label, count, await store_pattern(admin_id, pattern, label, count))
 
 
 @Client.on_callback_query(filters.regex(r"^fm_quickpurgecam$") & filters.user(ADMIN_ID))
 async def fm_quickpurge_cam(client: Client, callback: CallbackQuery):
-    """One-tap CAM/PreDVD purge — replaces the old /purge_cams command."""
-    pattern = r"cam|predvd|hdcam|tsrip|1xbet"
+    """One-tap CAM/PreDVD preset — replaces the old /purge_cams command."""
     await answer_callback_safely(callback)
-    count = await db.count_by_pattern(pattern)
-    if count == 0:
-        await callback.message.edit_text(
-            "✅ No CAM/PreDVD files found. Database is clean.", reply_markup=_BACK_BTN
-        )
-        return
-    await callback.message.edit_text(
-        f"⚡ **Quick Purge CAMs/PreDVD**\n\n"
-        f"Found: **{count:,}** low-quality files\n"
-        f"Pattern: `CAM | PreDVD | HDCAM | TSRip | 1xBet`\n\n"
-        f"Confirm delete?",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        f"🗑 Delete {count:,} files", callback_data=f"fm_bulkconfirm#{pattern}"
-                    ),
-                    InlineKeyboardButton("❌ Cancel", callback_data="file_manager_menu"),
-                ]
-            ]
-        ),
-    )
+    await clear_state(callback.from_user.id)
+    text, markup = await _pattern_preview(callback.from_user.id, CAM_PRESET, CAM_LABEL)
+    await callback.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
 
 
 @Client.on_callback_query(filters.regex(r"^fm_bulkdelete$") & filters.user(ADMIN_ID))
 async def fm_bulkdelete_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(
+    await answer_callback_safely(callback)
+    await open_prompt(
         callback,
         "fm_bulkdelete",
-        "🗑 **Bulk Delete by Pattern**\n\n"
-        "Send me a keyword or pattern to match file names.\n\n"
-        "**Examples:**\n"
-        "`HDCAM` — deletes all files with HDCAM in name\n"
-        "`480p Tamil` — deletes all 480p Tamil files\n\n"
-        "⚠️ You will see a **preview count** before anything is deleted.",
+        "🧹 <b>Keyword cleanup</b>\n\n"
+        "Send a word or phrase. Files whose name contains it (any case) are counted first; "
+        "nothing is deleted before you confirm.\n\n"
+        "Examples: <code>HDCAM</code> · <code>480p Tamil</code>",
+        screen(
+            [
+                [InlineKeyboardButton(f"⚡ {CAM_LABEL}", callback_data="fm_quickpurgecam")],
+                [InlineKeyboardButton("✕ Cancel", callback_data=LIBRARY)],
+            ]
+        ),
+        parse_mode=ParseMode.HTML,
     )
 
 
 @Client.on_callback_query(filters.regex(r"^fm_bulkconfirm#") & filters.user(ADMIN_ID))
 async def fm_bulk_confirm(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    pattern = callback.data.split("#")[1]
-    status = await callback.message.edit_text(f"🗑 Deleting files matching `{pattern}`...")
-    await answer_callback_safely(callback)
-
-    deleted = await db.purge_by_pattern(pattern)
-    await status.edit_text(
-        f"✅ **Bulk Delete Complete!**\n\n🗑 Deleted: `{deleted}` files matching `{pattern}`",
-        reply_markup=_BACK_BTN,
-    )
-
-
-# ── CLUSTER MIGRATION ─────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^fm_migrate$") & filters.user(ADMIN_ID))
-async def fm_migrate_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(
-        callback,
-        "fm_migrate",
-        "📦 **Cluster Migration**\n\n"
-        "Send me the source and destination cluster numbers on one line.\n\n"
-        "**Format:** `from_cluster to_cluster`\n"
-        "**Example:** `1 2` (moves all files from Cluster 1 → Cluster 2)\n\n"
-        "⚠️ Destination cluster must have enough free space.",
-    )
-
-
-@Client.on_callback_query(filters.regex(r"^fm_migrate_confirm#") & filters.user(ADMIN_ID))
-async def fm_migrate_confirm(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    parts = callback.data.split("#")
-    from_idx = int(parts[1]) - 1
-    to_idx = int(parts[2]) - 1
-    status = await callback.message.edit_text(
-        f"📦 **Migrating Cluster {from_idx + 1} → Cluster {to_idx + 1}...**\n\n"
-        "This runs in the background. You will be notified when it finishes."
-    )
-    await answer_callback_safely(callback)
-    try:
-        supervisor.spawn(
-            _run_migration(client, status, from_idx, to_idx),
-            key=f"maintenance:migration:{from_idx}:{to_idx}",
-            owner=f"admin:{callback.from_user.id}",
-            resources=("movie-catalog", f"cluster:{from_idx}", f"cluster:{to_idx}"),
-            drain_on_shutdown=True,
-        )
-    except TaskConflict as exc:
-        await status.edit_text(f"⚠️ **Migration not started:** `{exc}`")
-
-
-async def _run_migration(client, status_msg, from_idx, to_idx):
-    try:
-        migrated, skipped = await db.migrate_cluster(from_idx, to_idx)
-        if skipped == -1:
-            await status_msg.edit_text(
-                f"❌ **Migration Failed!**\n\nCluster {to_idx + 1} is full (>{CAPACITY_LIMIT_MB}MB). "
-                f"Choose a cluster with more free space.",
-                reply_markup=_BACK_BTN,
-            )
-        else:
-            await status_msg.edit_text(
-                f"✅ **Migration Complete!**\n\n"
-                f"📦 Moved: `{migrated}` files\n"
-                f"⚠️ Skipped: `{skipped}` (duplicates or errors)\n\n"
-                f"Cluster {from_idx + 1} → Cluster {to_idx + 1}",
-                reply_markup=_BACK_BTN,
-            )
-    except Exception as error:
-        reference = report_internal_error(logger, "file_migration", error)
-        await status_msg.edit_text(f"❌ Migration error. Reference: `{reference}`", reply_markup=_BACK_BTN)
-
-
-# ── FILES BY LANGUAGE ─────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^fm_bylang$") & filters.user(ADMIN_ID))
-async def fm_by_language(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await callback.message.edit_text("📊 **Counting files by language...**")
-    await answer_callback_safely(callback)
-
-    try:
-        lang_counts = await db.get_files_by_language()
-        total = sum(lang_counts.values())
-
-        lang_emojis = {
-            "Malayalam": "🌴",
-            "Tamil": "🎭",
-            "Telugu": "⭐",
-            "Hindi": "🇮🇳",
-            "English": "🌍",
-            "Kannada": "🏵",
-            "Dual Audio": "🎧",
-            "Multi Audio": "🎵",
-        }
-
-        text = "📊 **Files by Language**\n\n"
-        for lang, count in sorted(lang_counts.items(), key=lambda x: x[1], reverse=True):
-            if count == 0:
-                continue
-            emoji = lang_emojis.get(lang, "🔊")
-            pct = (count / total * 100) if total > 0 else 0
-            bar_filled = int(pct / 10)
-            bar = "█" * bar_filled + "░" * (10 - bar_filled)
-            text += f"{emoji} {lang:<12} [{bar}] `{count:,}`\n"
-
-        text += f"\n📁 **Total Tagged:** `{total:,}`"
-
-        await callback.message.edit_text(text, reply_markup=_BACK_BTN)
-    except Exception as error:
-        reference = report_internal_error(logger, "language_counts", error)
+    await answer_callback_safely(callback, "Checking…")
+    key = callback.data.split("#", 1)[1]
+    stored = await local_state.get_json(_PATTERN_NS, key)
+    if not stored or stored.get("admin") != callback.from_user.id:
         await callback.message.edit_text(
-            f"❌ Could not count languages. Reference: `{reference}`",
-            reply_markup=_BACK_BTN,
+            "⌛ This preview expired. Nothing was deleted. Run the cleanup again.", reply_markup=_BACK_BTN
         )
+        return
+    current = await db.count_by_pattern(stored["pattern"])
+    if current > stored["count"]:
+        # More files match than the admin approved: show the new count first.
+        await local_state.delete(_PATTERN_NS, key)
+        new_key = await store_pattern(callback.from_user.id, stored["pattern"], stored["label"], current)
+        text, markup = _preview(stored["label"], current, new_key)
+        await callback.message.edit_text(
+            "⚠️ More files match now than in the preview. Nothing was deleted.\n\n" + text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await local_state.delete(_PATTERN_NS, key)
+    await callback.message.edit_text(
+        f"🗑 Deleting files matching <code>{_html(stored['label'])}</code>…", parse_mode=ParseMode.HTML
+    )
+    deleted = await db.purge_by_pattern(stored["pattern"])
+    await callback.message.edit_text(
+        f"✅ <b>Keyword cleanup done</b>\n\n🗑 Removed <code>{deleted:,}</code> files matching "
+        f"<code>{_html(stored['label'])}</code>",
+        reply_markup=_BACK_BTN,
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ── TOP MISSING FILES ─────────────────────────────────────────────────────────
@@ -703,12 +562,7 @@ def _missed_key(query_id) -> str:
     return hashlib.sha1(str(query_id).encode("utf-8")).hexdigest()[:16]
 
 
-@Client.on_callback_query(filters.regex(r"^fm_missing$") & filters.user(ADMIN_ID))
-async def fm_missing_files(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await callback.message.edit_text("📋 **Fetching top missing searches...**")
-    await answer_callback_safely(callback)
-
+async def _show_missing(callback):
     try:
         missed = await db.get_top_missed(limit=15)
         if not missed:
@@ -731,14 +585,14 @@ async def fm_missing_files(client: Client, callback: CallbackQuery):
                 ]
             )
 
-        buttons.append(
-            [InlineKeyboardButton("‹ File Manager", callback_data="file_manager_menu")]
-        )
+        buttons.append([back_btn(LIBRARY)])
         await callback.message.edit_text(
             text,
             reply_markup=InlineKeyboardMarkup(buttons),
             parse_mode=ParseMode.HTML,
         )
+    except MessageNotModified:
+        pass
     except Exception as error:
         reference = report_internal_error(logger, "missing_files", error)
         await callback.message.edit_text(
@@ -747,9 +601,15 @@ async def fm_missing_files(client: Client, callback: CallbackQuery):
         )
 
 
+@Client.on_callback_query(filters.regex(r"^fm_missing$") & filters.user(ADMIN_ID))
+async def fm_missing_files(client: Client, callback: CallbackQuery):
+    await answer_callback_safely(callback, "Loading…")
+    await _show_missing(callback)
+
+
 @Client.on_callback_query(filters.regex(r"^fm_clear_missed#") & filters.user(ADMIN_ID))
 async def fm_clear_missed(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+    await answer_callback_safely(callback, "✅ Removed from missing list.")
     key = callback.data.split("#", 1)[1]
     # Buttons carry a short digest (Telegram caps callback data at 64 bytes and
     # a search text can be longer); find the entry it stands for.
@@ -757,36 +617,16 @@ async def fm_clear_missed(client: Client, callback: CallbackQuery):
     query_id = next((entry["_id"] for entry in missed if _missed_key(entry["_id"]) == key), None)
     if query_id is not None:
         await db.clear_missed_search(query_id)
-    await answer_callback_safely(callback, "✅ Removed from missing list.", show_alert=False)
-    # Refresh the list
-    await fm_missing_files(client, callback)
+    await _show_missing(callback)
 
 
 # ── INPUT HANDLER for file manager states ────────────────────────────────────
-# This catches admin text input for fm_* states.
-# It is a separate handler from admin.py's catch_admin_input — uses ContinuePropagation
-# so if state doesn't match here it passes through to admin.py.
-
-from pyrogram import ContinuePropagation, StopPropagation
+# Separate from admin.py's catch_admin_input; ContinuePropagation lets other
+# states pass through.
 
 
 @Client.on_message(
-    filters.private
-    & filters.text
-    & filters.user(ADMIN_ID)
-    & ~filters.command(
-        [
-            "start",
-            "admin",
-            "ban",
-            "unban",
-            "reset_db",
-            "broadcast",
-            "broadcast_status",
-            "filesearch",
-            "cancel",
-        ]
-    ),
+    filters.private & filters.text & filters.user(ADMIN_ID),
     group=-1,  # must win the race against filter.py's auto_filter — see admin.py's
     # matching catch_admin_input handler for the full explanation.
 )
@@ -796,158 +636,49 @@ async def fm_input_handler(client: Client, message: Message):
 
     if not state or not state.startswith("fm_"):
         raise ContinuePropagation
+    # Bot commands (/filesearch, /stats, /cancel, …) are never a typed value.
+    if message.text.startswith("/"):
+        raise ContinuePropagation
 
-    if message.text.lower() in ("/cancel", "cancel"):
+    if message.text.strip().lower() == "cancel":
         await restore_prompt(client, admin_id, fallback_message=message)
         await delete_prompt_input(message)
         raise StopPropagation
 
-    # fm_search
     if state == "fm_search":
         await restore_prompt(client, admin_id, fallback_message=message)
         await _do_file_search(client, message, message.text.strip())
 
-    # fm_bulkdelete — show dry-run preview first
     elif state == "fm_bulkdelete":
-        pattern = message.text.strip()
-        count = await db.count_by_pattern(pattern)
-        if count == 0:
-            await finish_prompt(
-                client,
-                admin_id,
-                f"ℹ️ No files match `{pattern}`. Nothing to delete.",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
-            raise StopPropagation
+        label = message.text.strip()
+        text, markup = await _pattern_preview(admin_id, keyword_pattern(label), label)
         await finish_prompt(
             client,
             admin_id,
-            f"⚠️ **Dry Run Preview**\n\n"
-            f"Pattern: `{pattern}`\n"
-            f"Files that would be deleted: **{count:,}**\n\n"
-            f"Confirm?",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            f"🗑 Delete {count:,} files", callback_data=f"fm_bulkconfirm#{pattern}"
-                        ),
-                        InlineKeyboardButton("❌ Cancel", callback_data="file_manager_menu"),
-                    ]
-                ]
-            ),
-            back_callback="file_manager_menu",
-            back_label="‹ File Manager",
+            text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            back_callback=LIBRARY,
+            back_label="◀ Library",
             fallback_message=message,
         )
 
-    # fm_migrate — parse "from to" format
-    elif state == "fm_migrate":
-        parts = message.text.strip().split()
-        if len(parts) != 2 or not all(p.isdigit() for p in parts):
-            await finish_prompt(
-                client,
-                admin_id,
-                "❌ Invalid format. Send two numbers like `1 2`.",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
-            raise StopPropagation
-        from_c, to_c = int(parts[0]), int(parts[1])
-        total_clusters = len(db.file_cols)
-        if not (1 <= from_c <= total_clusters) or not (1 <= to_c <= total_clusters):
-            await finish_prompt(
-                client,
-                admin_id,
-                f"❌ Cluster numbers must be between 1 and {total_clusters}.",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
-            raise StopPropagation
-        if from_c == to_c:
-            await finish_prompt(
-                client,
-                admin_id,
-                "❌ Source and destination cannot be the same.",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
-            raise StopPropagation
-        # Check destination has space
-        dest_size = await db.get_db_size(db.dbs[to_c - 1])
-        src_count = await db.file_cols[from_c - 1].count_documents({})
-        await finish_prompt(
-            client,
-            admin_id,
-            f"📦 **Migration Preview**\n\n"
-            f"From: Cluster {from_c} (`{src_count:,}` files)\n"
-            f"To: Cluster {to_c} (`{dest_size:.1f} MB` used / 512 MB)\n\n"
-            f"Confirm?",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "✅ Start Migration", callback_data=f"fm_migrate_confirm#{from_c}#{to_c}"
-                        ),
-                        InlineKeyboardButton("❌ Cancel", callback_data="file_manager_menu"),
-                    ]
-                ]
-            ),
-            back_callback="file_manager_menu",
-            back_label="‹ File Manager",
-            fallback_message=message,
-        )
-
-    # fm_editname_id — first step: admin sent the file object ID
-    elif state == "fm_editname_id":
-        obj_id = message.text.strip()
-        # Validate it looks like a MongoDB ObjectId (24 hex chars)
-        if len(obj_id) != 24 or not all(c in "0123456789abcdefABCDEF" for c in obj_id):
-            await message.reply_text(
-                "❌ That doesn't look like a valid File ID. "
-                "Get the ID from a `/filesearch` result.\n\n"
-                "Try again or use the Cancel button."
-            )
-            return  # keep state alive
-        await set_state(admin_id, f"fm_rename#{obj_id}")
-        context = await get_state_context(admin_id)
-        if context and context.get("prompt_chat_id") and context.get("prompt_message_id"):
-            await client.edit_message_text(
-                context["prompt_chat_id"],
-                context["prompt_message_id"],
-                f"✏️ **Edit Search Name**\n\nFile ID: `{obj_id}`\n\n"
-                "Send the new name used by search and result labels. The Telegram filename is unchanged.",
-                reply_markup=cancel_button(),
-            )
-
-    # fm_rename#<obj_id> — second step: admin sent new name
+    # fm_rename#<obj_id> — admin sent the new search name
     elif state.startswith("fm_rename#"):
         obj_id = state.split("#")[1]
         new_name = message.text.strip()
         success = await db.update_file_name(obj_id, new_name)
-        if success:
-            await finish_prompt(
-                client,
-                admin_id,
-                f"✅ **Search Name Updated**\n\nNew searchable name: `{new_name}`",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
-        else:
-            await finish_prompt(
-                client,
-                admin_id,
-                "❌ File not found. It may have been deleted already.",
-                back_callback="file_manager_menu",
-                back_label="‹ File Manager",
-                fallback_message=message,
-            )
+        await finish_prompt(
+            client,
+            admin_id,
+            f"✅ **Search Name Updated**\n\nNew searchable name: `{new_name}`"
+            if success
+            else "❌ File not found. It may have been deleted already.",
+            reply_markup=_BACK_BTN,
+            back_callback=LIBRARY,
+            back_label="◀ Library",
+            fallback_message=message,
+        )
 
     else:
         raise ContinuePropagation

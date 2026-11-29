@@ -171,6 +171,91 @@ def get_access_gates(config: dict) -> list[dict]:
     return legacy_access_gates(config)
 
 
+# Version 2 = ``access_gates`` is the only store; legacy fields are ignored.
+CANONICAL_SCHEMA_VERSION = 2
+MAX_ACCESS_GATES = 10
+
+
+def is_canonical(config: dict) -> bool:
+    try:
+        return int(config.get("access_gates_schema_version", 0) or 0) >= CANONICAL_SCHEMA_VERSION
+    except (TypeError, ValueError):
+        return False
+
+
+def editable_gates(config: dict) -> list[dict]:
+    """Every gate (disabled ones too) in the shape admin edits write back."""
+    raw = config.get("access_gates")
+    try:
+        schema_version = int(config.get("access_gates_schema_version", 0) or 0)
+    except (TypeError, ValueError):
+        schema_version = 0
+    if isinstance(raw, list) and schema_version >= 1:
+        return [_normalize_gate(item, i) for i, item in enumerate(raw) if isinstance(item, dict)]
+    return [_normalize_gate(item, i) for i, item in enumerate(legacy_access_gates(config))]
+
+
+def new_gate(channel_id, link, title, mode: str) -> dict:
+    timed = mode == "timed"
+    return _normalize_gate(
+        {
+            "key": gate_key(channel_id, mode),
+            "id": channel_id,
+            "label": str(title or "Access Channel"),
+            "link": link,
+            "mode": mode,
+            "interval_seconds": DEFAULT_TIMED_INTERVAL_SECONDS if timed else REQUIRED_INTERVAL_SECONDS,
+            "enabled": True,
+            "source": "access_gates",
+            "join_request": timed,
+        }
+    )
+
+
+def add_gate(gates: list[dict], gate: dict) -> list[dict]:
+    identity = channel_key(gate["id"])
+    if any(channel_key(item.get("id")) == identity for item in gates):
+        raise ValueError("That channel is already an access gate")
+    if len(gates) >= MAX_ACCESS_GATES:
+        raise ValueError(f"Remove a gate before adding another (maximum {MAX_ACCESS_GATES})")
+    return [*gates, gate]
+
+
+def toggle_gate_mode(gates: list[dict], key: str) -> list[dict]:
+    """Required <-> Timed. A new key makes every user pass the new rule once."""
+    updated = []
+    for gate in gates:
+        if gate["key"] == key:
+            mode = "timed" if gate["mode"] == "required" else "required"
+            gate = _normalize_gate(
+                {
+                    **gate,
+                    "key": gate_key(gate["id"], mode),
+                    "mode": mode,
+                    "interval_seconds": DEFAULT_TIMED_INTERVAL_SECONDS
+                    if mode == "timed"
+                    else REQUIRED_INTERVAL_SECONDS,
+                    "source": "access_gates",
+                    "join_request": mode == "timed",
+                }
+            )
+        updated.append(gate)
+    return updated
+
+
+def set_gate_interval(gates: list[dict], key: str, seconds: int) -> list[dict]:
+    return [
+        _normalize_gate({**gate, "interval_seconds": int(seconds)})
+        if gate["key"] == key and gate["mode"] == "timed"
+        else gate
+        for gate in gates
+    ]
+
+
+def remove_gate(gates: list[dict], key: str) -> list[dict]:
+    return [gate for gate in gates if gate["key"] != key]
+
+
 def access_gate_health(gate: dict) -> tuple[bool, str]:
     if not gate.get("id"):
         return False, "missing channel ID"

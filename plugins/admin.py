@@ -1,12 +1,13 @@
 import os
+import io
+import re
 import json
 import asyncio
 import logging
-import time
 from dotenv import load_dotenv
 from pyrogram import ContinuePropagation, StopPropagation
 from pyrogram import Client, filters
-from pyrogram.enums import ParseMode
+from pyrogram.enums import ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message, InlineKeyboardButton, CallbackQuery
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
@@ -20,13 +21,42 @@ from plugins.state import (
 )
 from plugins.verification_channels import (
     ChannelConfigurationError,
-    resolve_channel_id,
+    VerifiedChannel,
+    parse_request_fsub_input,
     resolve_request_fsub_channel,
 )
 from plugins.callbacks import answer_callback_safely
-from plugins.access_gates import access_gate_health, get_access_gates
+from plugins.access_gates import (
+    CANONICAL_SCHEMA_VERSION,
+    access_gate_health,
+    add_gate,
+    editable_gates,
+    get_access_gates,
+    new_gate,
+    remove_gate,
+    set_gate_interval,
+    toggle_gate_mode,
+)
+from plugins.admin_ui import (
+    CHANNELS,
+    GATES,
+    GROUPS,
+    LIBRARY,
+    LOOK,
+    ROOT,
+    SYSTEM,
+    back_btn,
+    btn,
+    drop_picker,
+    edit_prompt,
+    nav,
+    open_prompt,
+    remove_input,
+    screen,
+    send_picker,
+)
+from plugins.ui_helpers import restore_prompt
 from plugins.workload import workload_snapshot
-from plugins.ui_helpers import begin_prompt, delete_prompt_input, finish_prompt, restore_prompt
 from plugins.ui_text import BRAND
 from utils import (
     ADMIN_ID,
@@ -43,9 +73,9 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 MAX_CONFIG_BACKUP_BYTES = 64 * 1024
 CONFIG_RESTORE_CONFIRM_SECONDS = 120
+HTML = ParseMode.HTML
 
-# Reusable "Back to Panel" button — avoids repeating it everywhere
-_BACK_BTN = InlineKeyboardMarkup([[InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")]])
+_BACK_BTN = screen([], back=ROOT)
 
 
 async def _get_state(admin_id):
@@ -85,193 +115,836 @@ def _format_restore_diff(current: dict, changes: dict) -> str:
     return "\n".join(lines)
 
 
-async def get_admin_menu_data():
-    """Fetches live config and builds the dynamic admin panel."""
+async def _edit(callback, text, markup=None, parse_mode=HTML):
+    """Second edit of an already answered tap (progress -> result)."""
+    try:
+        await callback.message.edit_text(text[:4096], reply_markup=markup, parse_mode=parse_mode)
+    except MessageNotModified:
+        pass
+
+
+# ── CHANNEL ROLES ─────────────────────────────────────────────────────────────
+
+ROLES = {
+    "src": "📥 Sources",
+    "rel": "📰 New Releases",
+    "inbox": "🎫 Request Inbox",
+    "log": "🛠 Log",
+    "grp": "💬 Request group link",
+    "main": "🎬 Main channel link",
+}
+CHANNEL_ROLES = ("src", "rel", "inbox", "log")
+LINK_ROLES = ("grp", "main")
+POST_ROLES = ("rel", "inbox", "log")
+PICKER_IDS = {"src": 1, "rel": 2, "inbox": 3, "log": 4}
+GATE_PICKER_ID = 5
+_ROLE_HELP = {
+    "src": "New files posted in these channels are indexed automatically. Needs: bot is admin.",
+    "rel": "New uploads are announced here and the New Releases button opens it. "
+    "Needs: bot is admin with Post Messages.",
+    "inbox": "In-bot movie requests arrive here. Without it they go to the Log channel. "
+    "Needs: bot is admin with Post Messages.",
+    "log": "Optional. System alerts and request fallback. Needs: bot is admin with Post Messages.",
+    "grp": "The Request group button on /start and under every file.",
+    "main": "The main channel button under every delivered file.",
+}
+_ROLE_CONFIG_KEY = {"inbox": "request_channel_id", "log": "log_channel"}
+_TME_LINK = re.compile(r"^https://t\.me/(?:\+[\w-]{8,}|joinchat/[\w-]{8,}|[A-Za-z][A-Za-z0-9_]{3,31})/?$")
+
+
+def clean_tme_link(raw) -> str | None:
+    """Return a normalised https://t.me/... link, or None if it is not one."""
+    text = str(raw or "").strip()
+    if text.casefold().startswith("t.me/"):
+        text = "https://" + text
+    if len(text) > 512 or not _TME_LINK.match(text):
+        return None
+    return text.rstrip("/")
+
+
+def _source_ids(config):
+    from plugins.live_library import source_ids
+
+    return source_ids(config)
+
+
+def _main_channel_link(config):
+    return config.get("main_channel_link", os.getenv("MAIN_CHANNEL_LINK", "").strip())
+
+
+def role_status(config: dict, role: str) -> tuple[str, str]:
+    """(mark, short value) from config alone; Check does the live test."""
+    if role == "src":
+        ids = _source_ids(config)
+        return ("✅", f"{len(ids)} channel(s)") if ids else ("⚠️", "None set")
+    if role == "rel":
+        channel_id = int(config.get("update_channel_id") or 0)
+        link = config.get("update_channel")
+        if channel_id and link:
+            return "✅", str(channel_id)
+        return "⚠️", "Incomplete" if channel_id or link else "Not set"
+    if role == "inbox":
+        if int(config.get("request_channel_id") or 0):
+            return "✅", str(config["request_channel_id"])
+        return ("⚪", "Uses Log") if config.get("log_channel") else ("⚠️", "Not set")
+    if role == "log":
+        value = config.get("log_channel")
+        return ("✅", str(value)) if value not in (None, 0, "") else ("⚪", "Not set (optional)")
+    link = config.get("main_group", "") if role == "grp" else _main_channel_link(config)
+    if not link:
+        return "⚪", "Not set"
+    return ("✅", link) if clean_tme_link(link) else ("⚠️", "Invalid link")
+
+
+def attention_items(config: dict) -> list[str]:
+    items = [ROLES[role].split(" ", 1)[1] for role in ROLES if role_status(config, role)[0] == "⚠️"]
+    bad_gates = sum(not access_gate_health(gate)[0] for gate in get_access_gates(config))
+    if bad_gates:
+        items.append(f"{bad_gates} access gate(s)")
+    return items
+
+
+async def check_channel(client, identifier, *, need_post=False, want_link=False, supplied_link=None):
+    """Prove the target is a channel where the bot has the rights its role needs."""
+    try:
+        chat = await client.get_chat(identifier)
+    except Exception as exc:
+        raise ChannelConfigurationError(
+            "I can't see that channel. Add the bot to it as an admin, then try again."
+        ) from exc
+    if getattr(chat, "type", None) != ChatType.CHANNEL:
+        raise ChannelConfigurationError("That is not a channel. Pick a Telegram channel.")
+    try:
+        member = await client.get_chat_member(chat.id, client.me.id)
+    except Exception as exc:
+        raise ChannelConfigurationError(
+            "I found the channel but can't check my rights there. Make the bot an admin."
+        ) from exc
+    if member.status not in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}:
+        raise ChannelConfigurationError("The bot is not an admin in that channel yet.")
+    privileges = getattr(member, "privileges", None)
+    if need_post and member.status != ChatMemberStatus.OWNER and not getattr(
+        privileges, "can_post_messages", False
+    ):
+        raise ChannelConfigurationError("The bot needs the Post Messages right in that channel.")
+    username = getattr(chat, "username", None)
+    link = f"https://t.me/{username}" if username else ""
+    if want_link and not link:
+        try:
+            link = (await client.create_chat_invite_link(chat.id, creates_join_request=False)).invite_link
+        except Exception:
+            link = supplied_link or ""
+        if not link:
+            raise ChannelConfigurationError(
+                "The channel is private and I could not make a join link. Give the bot the "
+                "Invite Users right, or send: numeric ID + invite link."
+            )
+    return VerifiedChannel(chat_id=int(chat.id), link=link, title=str(chat.title or username or chat.id))
+
+
+def channel_ref(message):
+    """(identifier, private link) from a picked chat, a forward or pasted text."""
+    shared = getattr(message, "chat_shared", None)
+    if shared is not None and getattr(shared, "chat", None) is not None:
+        return int(shared.chat.id), None
+    origin = getattr(message, "forward_origin", None)
+    forwarded = origin is not None or getattr(message, "forward_date", None) is not None
+    chat = None
+    if origin is not None:
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+    chat = chat or getattr(message, "forward_from_chat", None)
+    if chat is not None:
+        return int(chat.id), None
+    if forwarded:
+        raise ChannelConfigurationError("Forward a post from the channel itself.")
+    return parse_request_fsub_input(message.text or "")
+
+
+async def channels_view(note=""):
     config = await db.get_config()
-    total_users, _, total_files, _, total_groups = await db.get_bot_stats()
-
-    gate_count = len(get_access_gates(config))
-    fsub_status = (
-        f"✅ {gate_count} gate{'s' if gate_count != 1 else ''}" if gate_count > 0 else "⚫ Disabled"
-    )
-
-    # config.get('log_channel') returns 0 when unset, and 0 is falsy — a naive
-    # truthy check would show "Missing" even after saving a valid channel ID,
-    # so explicitly check for None/0/"" instead.
-    log_val = config.get("log_channel")
-    log_status = "✅ Set" if log_val not in [None, 0, ""] else "❌ Missing"
-
+    rows, lines = [], []
+    for role in ROLES:
+        mark, value = role_status(config, role)
+        rows.append([btn(f"{mark} {ROLES[role]}", f"ad:ch:{role}")])
+        lines.append(f"{mark} {ROLES[role]}: <code>{_html(value[:48])}</code>")
+    rows.append([btn("🩺 Check all", "ad:ch:check")])
     text = (
-        f"🛠 **{BRAND} Control Center**\n\n"
-        "🟢 **Status**  Online\n"
-        f"📚 **Library**  `{total_files:,}` files\n"
-        f"👥 **Audience**  `{total_users:,}` users  •  `{total_groups:,}` groups\n"
-        f"🔐 **Access**  {fsub_status}\n"
-        f"📡 **Logging**  {log_status}\n\n"
-        "Choose an area to manage."
+        "📡 <b>Channels</b>\n\n"
+        + "\n".join(lines)
+        + "\n\n✅ ready · ⚠️ needs attention · ⚪ not set\nTap a row to set, change or check it."
+    )
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
+
+
+async def role_view(role, note=""):
+    config = await db.get_config()
+    mark, value = role_status(config, role)
+    if role == "src":
+        return await sources_view(note)
+    text = f"{ROLES[role]}\n\n{_ROLE_HELP[role]}\n\nNow: {mark} <code>{_html(value)}</code>"
+    if role == "rel" and config.get("update_channel"):
+        text += f"\nJoin link: <code>{_html(config['update_channel'])}</code>"
+    stored = {
+        "rel": config.get("update_channel_id") or config.get("update_channel"),
+        "inbox": config.get("request_channel_id"),
+        "log": config.get("log_channel"),
+        "grp": config.get("main_group"),
+        "main": config.get("main_channel_link"),
+    }
+    is_set = bool(stored[role])
+    rows = [[btn("✏ Change" if is_set else "➕ Set", f"ad:ch:{role}:set")]]
+    second = []
+    if role in CHANNEL_ROLES and is_set:
+        second.append(btn("🔍 Check", f"ad:ch:{role}:chk"))
+    if is_set:
+        second.append(btn("🗑 Clear", f"ad:ch:{role}:rm"))
+    rows.append(second)
+    if role == "rel":
+        rows.append([btn("📡 Automatic Library", "live_status")])
+    return (note + "\n\n" if note else "") + text, screen(rows, back=CHANNELS)
+
+
+async def sources_view(note=""):
+    config = await db.get_config()
+    env_channel = int(os.getenv("DATABASE_CHANNEL_ID", "0") or 0)
+    ids = _source_ids(config)
+    rows = [[btn(f"📥 {source}" + (" (env)" if source == env_channel else ""), f"ad:src:{source}")] for source in ids]
+    rows.append([btn("➕ Add source", "ad:ch:src:set")])
+    text = f"{ROLES['src']}\n\n{_ROLE_HELP['src']}\n\n" + (
+        f"{len(ids)} source channel(s). Tap one to check or remove it."
+        if ids
+        else "⚠️ No source channel is set."
+    )
+    return (note + "\n\n" if note else "") + text, screen(rows, back=CHANNELS)
+
+
+async def source_view(source: int, note=""):
+    env_channel = int(os.getenv("DATABASE_CHANNEL_ID", "0") or 0)
+    text = f"📥 <b>Source</b> <code>{source}</code>"
+    if source == env_channel:
+        text += "\n\nThis one comes from <code>DATABASE_CHANNEL_ID</code> in your hosting panel; change it there."
+    rows = [[btn("🔍 Check", f"ad:src:{source}:chk")]]
+    if source != env_channel:
+        rows[0].append(btn("🗑 Remove", f"ad:src:{source}:rm"))
+    return (note + "\n\n" if note else "") + text, screen(rows, back="ad:ch:src", back_label="Sources")
+
+
+async def save_channel_role(role, verified: VerifiedChannel):
+    if role == "src":
+        from plugins.live_library import store
+
+        await db.add_db_channel(verified.chat_id)
+        await store().watch(verified.chat_id)
+    elif role == "rel":
+        await db.update_config_fields(
+            {
+                "update_channel_id": verified.chat_id,
+                "update_channel": verified.link,
+                "release_posts_enabled": False,
+                "release_preview_destination": 0,
+            }
+        )
+    else:
+        await db.update_config(_ROLE_CONFIG_KEY[role], verified.chat_id)
+
+
+async def clear_channel_role(role):
+    if role == "rel":
+        await db.update_config_fields({"update_channel_id": 0, "update_channel": "", "release_posts_enabled": False})
+    elif role in _ROLE_CONFIG_KEY:
+        await db.update_config(_ROLE_CONFIG_KEY[role], 0)
+    elif role == "grp":
+        await db.update_config("main_group", "")
+    elif role == "main":
+        await db.update_config("main_channel_link", "")
+
+
+def channel_prompt_text(role, error=""):
+    needs = " with <b>Post Messages</b>" if role in POST_ROLES else ""
+    text = (
+        f"{ROLES[role]}\n\nSend the channel. Any of these works:\n"
+        "• tap <b>📢 Pick a channel</b> on the keyboard below\n"
+        "• paste <code>@username</code> or a <code>t.me</code> link\n"
+        "• paste the numeric ID (private: <code>-100… https://t.me/+…</code>)\n"
+        "• forward any post from that channel\n\n"
+        f"The bot must be an admin there{needs}."
+    )
+    return text + (f"\n\n⚠️ {_html(error)}" if error else "")
+
+
+def link_prompt_text(role, error=""):
+    text = (
+        f"{ROLES[role]}\n\n{_ROLE_HELP[role]}\n\n"
+        "Send a Telegram link like <code>https://t.me/YourGroup</code> or "
+        "<code>https://t.me/+invite</code>."
+    )
+    return text + (f"\n\n⚠️ {_html(error)}" if error else "")
+
+
+# ── ACCESS GATES ──────────────────────────────────────────────────────────────
+
+
+def _interval_label(gate):
+    seconds = int(gate.get("interval_seconds") or 0)
+    return f"{seconds // 3600}h" if seconds >= 3600 else f"{max(1, seconds // 60)} min"
+
+
+def _gate_line(index, gate):
+    healthy, reason = access_gate_health(gate)
+    mode = "Required" if gate["mode"] == "required" else "Timed"
+    line = (
+        f"{'✅' if healthy else '⚠️'} {index}. <b>{mode}</b> · every {_interval_label(gate)} · "
+        f"{_html(gate.get('label') or '')} <code>{_html(gate.get('id') or 'missing ID')}</code>"
+    )
+    if gate.get("join_request"):
+        line += " · join request counts"
+    if not gate.get("enabled", True):
+        line += " · off"
+    return line + ("" if healthy else f"\n   Fix: {_html(reason)}")
+
+
+async def save_gates(gates):
+    await db.update_config_fields(
+        {"access_gates": gates, "access_gates_schema_version": CANONICAL_SCHEMA_VERSION}
     )
 
-    # Two-tier dashboard: the root panel only shows the 4 category tiles
-    # (plus Close) — each opens a submenu built from _CATEGORY_MENUS below.
-    # Same underlying callbacks as before, just better information
-    # architecture instead of one flat 19-button wall.
+
+async def gates_view(note=""):
+    await db.migrate_access_gates()
+    config = await db.get_config()
+    gates = editable_gates(config)
+    rows = [
+        [btn(f"{index}. {'🔒 Required' if gate['mode'] == 'required' else '⏱ Timed'} · {str(gate.get('label') or gate.get('id'))[:20]}", f"ad:gt:k:{gate['key']}")]
+        for index, gate in enumerate(gates, 1)
+    ]
+    rows.append([btn("➕ Add gate", "ad:gt:add"), btn("♻️ Refresh links", "ad:gt:links")])
+    text = (
+        "🔐 <b>Access Gates</b>\n\n"
+        "Users pass every gate before a file is delivered.\n"
+        "Required: checked every 15 min. Timed: once per interval.\n\n"
+        + ("\n".join(_gate_line(i, gate) for i, gate in enumerate(gates, 1)) or "⚫ No gates. Everyone gets files.")
+    )
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
+
+
+def _find_gate(config, key):
+    return next((gate for gate in editable_gates(config) if gate["key"] == key), None)
+
+
+async def gate_view(key, note=""):
+    config = await db.get_config()
+    gate = _find_gate(config, key)
+    if gate is None:
+        return await gates_view("⚠️ That gate no longer exists.")
+    timed = gate["mode"] == "timed"
+    rows = [[btn("🔒 Make Required" if timed else "⏱ Make Timed", f"ad:gt:k:{key}:mode")]]
+    second = [btn("🗑 Remove", f"ad:gt:k:{key}:rm")]
+    if timed:
+        second.insert(0, btn("⏱ Interval", f"ad:gt:k:{key}:iv"))
+    rows.append(second)
+    text = "🔐 <b>Access Gate</b>\n\n" + _gate_line(1, gate).split(" ", 2)[2]
+    if gate.get("link"):
+        text += f"\nJoin link: <code>{_html(gate['link'])}</code>"
+    return (note + "\n\n" if note else "") + text, screen(rows, back=GATES)
+
+
+async def refresh_gate_links(client):
+    config = await db.get_config()
+    gates = editable_gates(config)
+    refreshed = skipped = 0
+    for index, gate in enumerate(gates):
+        channel_id = gate.get("id")
+        if not channel_id:
+            skipped += 1
+            continue
+        try:
+            target = int(channel_id) if str(channel_id).lstrip("-").isdigit() else channel_id
+            chat = await client.get_chat(target)
+            username = getattr(chat, "username", None)
+            if username:
+                link = f"https://t.me/{username}"
+            else:
+                invite = await client.create_chat_invite_link(
+                    int(chat.id), creates_join_request=bool(gate.get("join_request"))
+                )
+                link = invite.invite_link
+            gates[index] = {**gate, "link": link}
+            refreshed += 1
+        except Exception as error:
+            report_internal_error(logger, "admin_refresh_invite", error, channel_id=channel_id)
+            skipped += 1
+    if refreshed:
+        await save_gates(gates)
+    return refreshed, skipped
+
+
+# ── SECTION SCREENS ───────────────────────────────────────────────────────────
+
+
+async def get_admin_menu_data():
+    """Root panel: short status header and the six sections."""
+    config = await db.get_config()
+    total_files = await db.get_total_files()
+    attention = attention_items(config)
+    status = (
+        "✅ Channels and gates look fine"
+        if not attention
+        else f"⚠️ Needs attention: {_html(', '.join(attention))}"
+    )
+    text = (
+        f"🛠 <b>{_html(BRAND)} Control Center</b>\n\n"
+        f"📚 Files  <code>{total_files:,}</code>\n"
+        f"📰 New-release posts  <b>{'On' if config.get('release_posts_enabled') else 'Off'}</b>\n"
+        f"🔧 Maintenance  <b>{'On' if config.get('maintenance_mode') else 'Off'}</b>\n"
+        f"{status}"
+    )
     markup = InlineKeyboardMarkup(
         [
-            [
-                InlineKeyboardButton("📚 Library", callback_data="admin_cat_library"),
-                InlineKeyboardButton("🎨 Appearance", callback_data="admin_cat_appearance"),
-            ],
-            [
-                InlineKeyboardButton("👥 Access", callback_data="admin_cat_users"),
-                InlineKeyboardButton("⚙ Preferences", callback_data="admin_cat_settings"),
-            ],
-            [
-                InlineKeyboardButton("📊 Analytics", callback_data="admin_stats"),
-                InlineKeyboardButton("🩺 System", callback_data="admin_cat_health"),
-            ],
-            [InlineKeyboardButton("✕ Close", callback_data="close_data")],
+            [btn("📡 Channels", CHANNELS), btn("🔐 Access Gates", GATES)],
+            [btn("📚 Library", LIBRARY), btn("🎨 Look & Text", LOOK)],
+            [btn("👥 Groups & Broadcast", GROUPS)],
+            [btn("📊 Status & Backup", SYSTEM)],
+            [btn("✕ Close", "close_data")],
         ]
     )
     return text, markup
 
 
-# ── TWO-TIER DASHBOARD: CATEGORY SUBMENUS ─────────────────────────────────────
-# Every entry here is one of the exact same callback_data strings the old
-# flat menu used — this only changes how they're grouped and navigated to,
-# not what they do or how they're handled.
+async def library_view(note=""):
+    from tmdb import tmdb_configured
 
-_CATEGORY_MENUS = {
-    "library": (
-        "📚 **Library**",
-        "Manage source channels and every indexed file.",
-        [
-            ("📥 Source Channels", "db_chan_menu"),
-            ("🗂 File Manager", "file_manager_menu"),
-        ],
-    ),
-    "appearance": (
-        "🎨 **Appearance**",
-        "Control the home screen and delivered-file text.",
-        [
-            ("🏠 Home Screen", "home_screen_menu"),
-            ("📝 Delivery Caption", "edit_captiontemplate"),
-        ],
-    ),
-    "users": (
-        "👥 **Users, Groups & Access**",
-        "Manage verification requirements and connected groups.",
-        [
-            ("🛡 Access Gates", "verification_gates_menu"),
-            ("🏘 Group Manager", "group_manager_menu"),
-        ],
-    ),
-    "settings": (
-        "⚙ **Preferences & Backup**",
-        "Manage channels, deletion rules, backups and deployment.",
-        [
-            ("📣 Broadcasts", "broadcast_jobs_menu"),
-            ("💬 Request Group", "edit_maingroup"),
-            ("📰 New Releases Channel", "releases_channel_menu"),
-            ("🎫 Request Inbox", "edit_requestchannel"),
-            ("🛠 System Log Channel", "edit_logchannel"),
-            ("⏱ Default Auto-Delete", "edit_autodeletetime"),
-            ("⬇ Export Backup", "admin_export_config"),
-            ("⬆ Restore Backup", "admin_restore_config"),
-        ],
-    ),
-    "health": (
-        "🩺 **Health & System**",
-        "Check Telegram connections and internal system health.",
-        [
-            ("📡 Telegram Channels", "channel_health_check"),
-            ("🧪 System Diagnostics", "known_issues_check"),
-            ("🛠 Maintenance", "admin_toggle_maintenance"),
-        ],
-    ),
+    config = await db.get_config()
+    total_files = await db.get_total_files()
+    text = (
+        "📚 <b>Library</b>\n\n"
+        f"Files  <code>{total_files:,}</code>\n"
+        f"New-release posts  <b>{'On' if config.get('release_posts_enabled') else 'Off'}</b>\n"
+        f"TMDB  <b>{'Configured' if tmdb_configured() else 'Key missing'}</b>"
+    )
+    rows = [
+        [btn("📡 Automatic Library", "live_status")],
+        [btn("🔎 Find files", "fm_search"), btn("🧬 Duplicates", "fm_duplicates")],
+        [btn("🧹 Keyword cleanup", "fm_bulkdelete"), btn("📋 Missing", "fm_missing")],
+    ]
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
+
+
+LOOK_FIELDS = {
+    "welcome": "💬 Home text",
+    "media": "🖼 Home media",
+    "caption": "📝 Delivery caption",
+    "autodel": "⏱ Auto-delete",
 }
 
-_CATEGORY_BACK_BTN = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")]]
-)
+
+def _auto_delete_minutes(config):
+    return max(1, int(config.get("auto_delete_time", 300) or 300) // 60)
 
 
-@Client.on_callback_query(
-    filters.regex(r"^admin_cat_(library|appearance|users|settings|health)$") & filters.user(ADMIN_ID)
-)
-async def show_category_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await _clear_state(callback.from_user.id)
-    key = callback.data.split("_", 2)[2]
-    title, description, items = _CATEGORY_MENUS[key]
+async def look_view(note=""):
+    config = await db.get_config()
+    text = (
+        "🎨 <b>Look &amp; Text</b>\n\n"
+        f"Home text  <b>{'Custom' if config.get('welcome_text') else 'Default'}</b>\n"
+        f"Home media  <b>{'Set' if config.get('start_media') else 'Not set'}</b>\n"
+        f"Delivery caption  <b>{'Custom' if config.get('file_caption_template') else 'Default'}</b>\n"
+        f"Auto-delete  <b>{_auto_delete_minutes(config)} min</b> (groups can override)"
+    )
+    rows = [
+        [btn(LOOK_FIELDS["welcome"], "ad:look:welcome"), btn(LOOK_FIELDS["media"], "ad:look:media")],
+        [btn(LOOK_FIELDS["caption"], "ad:look:caption"), btn(LOOK_FIELDS["autodel"], "ad:look:autodel")],
+    ]
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
 
-    text = f"{title}\n\n{description}"
-    buttons = []
-    for index in range(0, len(items), 2):
-        buttons.append(
-            [InlineKeyboardButton(label, callback_data=cb) for label, cb in items[index : index + 2]]
+
+def look_prompt_text(field, config, error=""):
+    if field == "welcome":
+        text = (
+            "💬 <b>Home text</b>\n\nSend the new /start message. Telegram HTML works "
+            "(<code>&lt;b&gt;</code>, <code>&lt;i&gt;</code>, <code>&lt;blockquote&gt;</code>).\n"
+            "<code>{mention}</code> tags the user, <code>{first_name}</code> is their name, "
+            "<code>{total_files:,}</code> is the live file count."
         )
-    buttons.append([InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")])
+    elif field == "media":
+        text = "🖼 <b>Home media</b>\n\nSend a direct link (for example Catbox) to an image, GIF or MP4."
+    elif field == "caption":
+        text = (
+            "📝 <b>Delivery caption</b>\n\nThe text under every delivered file (the file itself is not renamed).\n"
+            "Variables: <code>{filename}</code> <code>{raw_filename}</code> <code>{size}</code> "
+            "<code>{quality}</code> <code>{codec}</code> <code>{lang}</code> <code>{username}</code> "
+            "<code>{delete_minutes}</code>\n\nSend <code>clear</code> for the default caption."
+        )
+    else:
+        text = (
+            "⏱ <b>Auto-delete</b>\n\nHow long delivered files stay before deletion. "
+            "Groups can override this in Groups &amp; Broadcast.\n"
+            f"Send a number from <code>1</code> to <code>60</code> minutes.\n"
+            f"Current: <code>{_auto_delete_minutes(config)}</code> minutes."
+        )
+    return text + (f"\n\n⚠️ {_html(error)}" if error else "")
 
-    try:
-        await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(buttons))
-    except Exception:
-        await callback.message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
 
-
-@Client.on_callback_query(filters.regex(r"^home_screen_menu$") & filters.user(ADMIN_ID))
-async def show_home_screen_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+async def groups_view(note=""):
     config = await db.get_config()
+    whitelist = config.get("group_whitelist_mode", "blacklist") == "whitelist"
     text = (
-        "🏠 **Home Screen**\n\n"
-        f"Home text: `{'Custom' if config.get('welcome_text') else 'Default'}`\n"
-        f"Home media: `{'Configured' if config.get('start_media') else 'Not set'}`\n\n"
-        "These settings control the `/start` screen in private chat. "
-        "Group welcome messages are separate system messages."
+        "👥 <b>Groups &amp; Broadcast</b>\n\n"
+        + ("🔒 Whitelist mode: only approved groups work" if whitelist else "🔓 Open mode: all groups except banned")
+        + f"\nConnected groups  <code>{await db.get_group_count():,}</code>"
     )
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("💬 Edit Home Text", callback_data="edit_welcometext"),
-                InlineKeyboardButton("🖼 Edit Home Media", callback_data="edit_media"),
-            ],
-            [InlineKeyboardButton("‹ Appearance", callback_data="admin_cat_appearance")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
+    rows = [
+        [btn("⚙ Manage groups", "gm_settings_prompt"), btn("🔎 Find group", "gm_find")],
+        [btn("🔓 Switch to open mode" if whitelist else "🔒 Switch to whitelist", "ad:grp:mode")],
+        [btn("📣 Broadcast Center", "broadcast_jobs_menu")],
+    ]
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
 
 
-@Client.on_callback_query(filters.regex(r"^releases_channel_menu$") & filters.user(ADMIN_ID))
-async def show_releases_channel_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+async def group_mode_confirm_view():
     config = await db.get_config()
-    channel_id = int(config.get("update_channel_id", 0) or 0)
-    link_set = bool(config.get("update_channel"))
-    complete = bool(channel_id and link_set)
+    whitelist = config.get("group_whitelist_mode", "blacklist") == "whitelist"
+    if whitelist:
+        text = "🔓 <b>Switch to open mode?</b>\n\nEvery group except banned ones will be able to use the bot."
+    else:
+        text = (
+            "🔒 <b>Switch to whitelist mode?</b>\n\nOnly groups you approved in Manage groups "
+            "will keep working. All other groups stop getting results."
+        )
+    rows = [[btn("✅ Yes, switch", "ad:grp:mode:y")]]
+    return text, screen(rows, back=GROUPS)
+
+
+async def system_view(note=""):
+    config = await db.get_config()
+    maintenance = bool(config.get("maintenance_mode"))
     text = (
-        "📰 **New Releases Channel**\n\n"
-        f"Status: `{'Ready' if complete else 'Incomplete'}`\n"
-        f"Channel ID: `{'Set' if channel_id else 'Missing'}`\n"
-        f"Public/join link: `{'Set' if link_set else 'Missing'}`\n\n"
-        "One channel is used for both automatic new-upload announcements "
-        "and the New Releases button shown to users."
+        "📊 <b>Status &amp; Backup</b>\n\n"
+        f"🔧 Maintenance  <b>{'On: users see the maintenance message' if maintenance else 'Off'}</b>\n"
+        "Backups skip private invite links, IDs and source channels."
     )
-    markup = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("✏ Set Channel", callback_data="edit_releaseschannel")],
-            [InlineKeyboardButton("✕ Clear Channel", callback_data="releases_channel_clear")],
-            [InlineKeyboardButton("Automatic Library", callback_data="live_status")],
-            [InlineKeyboardButton("‹ Preferences", callback_data="admin_cat_settings")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
+    rows = [
+        [InlineKeyboardButton("📊 Analytics", callback_data="admin_stats"), btn("🧪 Diagnostics", "ad:sys:diag")],
+        [btn("🔧 Maintenance: turn " + ("off" if maintenance else "on"), "ad:sys:maint")],
+        [btn("⬇ Export backup", "admin_export_config"), btn("⬆ Restore backup", "ad:sys:restore")],
+    ]
+    return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
 
 
-@Client.on_callback_query(filters.regex(r"^releases_channel_clear$") & filters.user(ADMIN_ID))
-async def clear_releases_channel(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback, "New Releases channel cleared")
-    await db.update_config_fields({"update_channel_id": 0, "update_channel": "", "release_posts_enabled": False})
-    await show_releases_channel_menu(client, callback)
+# ── ROUTER ────────────────────────────────────────────────────────────────────
+
+
+async def _leave_prompt(client, admin_id):
+    await _clear_state(admin_id)
+    await drop_picker(client, admin_id)
+
+
+def _cancel_markup(target):
+    return screen([[btn("✕ Cancel", target)]])
+
+
+async def route(client, callback, data):
+    """Render the screen or run the action named by an ``ad:`` callback."""
+    admin_id = callback.from_user.id
+    parts = data.split(":")
+    section = parts[1] if len(parts) > 1 else "root"
+    rest = parts[2:]
+
+    async def show(view):
+        text, markup = view
+        await nav(callback, text, markup, parse_mode=HTML)
+
+    # Opening a prompt sets state below; every other tap closes an open one.
+    await _leave_prompt(client, admin_id)
+
+    if section == "root":
+        return await show(await get_admin_menu_data())
+
+    if section == "ch":
+        if not rest:
+            return await show(await channels_view())
+        if rest[0] == "check":
+            return await channel_health_check(client, callback)
+        role = rest[0]
+        if role not in ROLES:
+            return await show(await channels_view())
+        action = rest[1] if len(rest) > 1 else ""
+        if action == "set":
+            if role in LINK_ROLES:
+                return await open_prompt(
+                    callback, f"ad_link:{role}", link_prompt_text(role), _cancel_markup(f"ad:ch:{role}"), parse_mode=HTML
+                )
+            await open_prompt(
+                callback, f"ad_ch:{role}", channel_prompt_text(role), _cancel_markup(f"ad:ch:{role}"), parse_mode=HTML
+            )
+            await send_picker(
+                client, callback.message.chat.id, admin_id, PICKER_IDS[role], post_messages=role in POST_ROLES
+            )
+            return
+        if action == "chk" and role in CHANNEL_ROLES:
+            config = await db.get_config()
+            channel_id = int(config.get("update_channel_id") or 0) if role == "rel" else int(
+                config.get(_ROLE_CONFIG_KEY.get(role, ""), 0) or 0
+            )
+            try:
+                if not channel_id:
+                    raise ChannelConfigurationError("Nothing is set yet.")
+                verified = await check_channel(client, channel_id, need_post=role in POST_ROLES)
+                note = f"✅ Check passed: {_html(verified.title)}"
+            except ChannelConfigurationError as error:
+                note = f"⚠️ Check failed: {_html(str(error))}"
+            return await show(await role_view(role, note))
+        if action == "rm":
+            text = f"🗑 <b>Clear {ROLES[role]}?</b>\n\nYou can set it again any time."
+            return await show((text, screen([[btn("🗑 Yes, clear", f"ad:ch:{role}:rmy")]], back=f"ad:ch:{role}")))
+        if action == "rmy":
+            await clear_channel_role(role)
+            return await show(await role_view(role, "✅ Cleared"))
+        return await show(await role_view(role))
+
+    if section == "src":
+        try:
+            source = int(rest[0])
+        except (IndexError, ValueError):
+            return await show(await sources_view())
+        action = rest[1] if len(rest) > 1 else ""
+        env_channel = int(os.getenv("DATABASE_CHANNEL_ID", "0") or 0)
+        if action == "chk":
+            try:
+                await check_channel(client, source)
+                note = "✅ Check passed: the bot is an admin there."
+            except ChannelConfigurationError as error:
+                note = f"⚠️ Check failed: {_html(str(error))}"
+            return await show(await source_view(source, note))
+        if action == "rm" and source != env_channel:
+            text = f"🗑 <b>Remove source</b> <code>{source}</code>?\n\nNew posts there will no longer be indexed. Indexed files stay."
+            return await show((text, screen([[btn("🗑 Yes, remove", f"ad:src:{source}:rmy")]], back=f"ad:src:{source}", back_label="Source")))
+        if action == "rmy" and source != env_channel:
+            await db.remove_db_channel(source)
+            return await show(await sources_view(f"✅ Source <code>{source}</code> removed"))
+        return await show(await source_view(source))
+
+    if section == "gt":
+        if not rest:
+            return await show(await gates_view())
+        if rest[0] == "links":
+            await nav(callback, "♻️ <b>Refreshing join links…</b>", None, parse_mode=HTML)
+            refreshed, skipped = await refresh_gate_links(client)
+            text, markup = await gates_view(f"♻️ Refreshed {refreshed} link(s), skipped {skipped}.")
+            return await _edit(callback, text, markup)
+        if rest[0] == "add":
+            if len(rest) > 1 and rest[1] in {"required", "timed"}:
+                mode = rest[1]
+                text = (
+                    f"➕ <b>Add {'Required' if mode == 'required' else 'Timed'} gate</b>\n\n"
+                    "Send the channel: tap <b>📢 Pick a channel</b> below, paste <code>@username</code>, "
+                    "a <code>t.me</code> link, the numeric ID (private: <code>-100… https://t.me/+…</code>) "
+                    "or forward a post from it.\n\nThe bot must be an admin there."
+                )
+                await open_prompt(callback, f"ad_gate:{mode}", text, _cancel_markup(GATES), parse_mode=HTML)
+                await send_picker(client, callback.message.chat.id, admin_id, GATE_PICKER_ID, invite_users=True)
+                return
+            text = (
+                "➕ <b>Add access gate</b>\n\n"
+                "🔒 Required: users must be members; checked every 15 min.\n"
+                "⏱ Timed: checked once per interval (default 24h); a join request counts."
+            )
+            rows = [[btn("🔒 Required", "ad:gt:add:required"), btn("⏱ Timed", "ad:gt:add:timed")]]
+            return await show((text, screen(rows, back=GATES)))
+        if rest[0] == "k" and len(rest) > 1:
+            key, action = rest[1], (rest[2] if len(rest) > 2 else "")
+            config = await db.get_config()
+            gates = editable_gates(config)
+            gate = next((item for item in gates if item["key"] == key), None)
+            if gate is None:
+                return await show(await gates_view("⚠️ That gate no longer exists."))
+            if action == "mode":
+                gates = toggle_gate_mode(gates, key)
+                await save_gates(gates)
+                new_key = next(item["key"] for item in gates if item.get("id") == gate.get("id"))
+                return await show(await gate_view(new_key, "✅ Gate updated"))
+            if action == "iv" and gate["mode"] == "timed":
+                text = (
+                    "⏱ <b>Gate interval</b>\n\nHow often a user is checked again, in hours "
+                    f"(<code>1</code>–<code>720</code>).\nCurrent: <code>{_interval_label(gate)}</code>."
+                )
+                return await open_prompt(callback, f"ad_gate_iv:{key}", text, _cancel_markup(f"ad:gt:k:{key}"), parse_mode=HTML)
+            if action == "rm":
+                text = "🗑 <b>Remove this gate?</b>\n\nUsers will no longer need to join this channel."
+                return await show((text, screen([[btn("🗑 Yes, remove", f"ad:gt:k:{key}:rmy")]], back=f"ad:gt:k:{key}", back_label="Gate")))
+            if action == "rmy":
+                await save_gates(remove_gate(gates, key))
+                return await show(await gates_view("✅ Gate removed"))
+            return await show(await gate_view(key))
+        return await show(await gates_view())
+
+    if section == "lib":
+        return await show(await library_view())
+
+    if section == "look":
+        field = rest[0] if rest else ""
+        if field in LOOK_FIELDS:
+            config = await db.get_config()
+            return await open_prompt(
+                callback, f"ad_look:{field}", look_prompt_text(field, config), _cancel_markup(LOOK), parse_mode=HTML
+            )
+        return await show(await look_view())
+
+    if section == "grp":
+        if rest[:1] == ["mode"]:
+            if rest[1:2] == ["y"]:
+                config = await db.get_config()
+                new_mode = "blacklist" if config.get("group_whitelist_mode") == "whitelist" else "whitelist"
+                await db.update_config("group_whitelist_mode", new_mode)
+                label = "✅ Whitelist mode is on" if new_mode == "whitelist" else "✅ Open mode is on"
+                return await show(await groups_view(label))
+            return await show(await group_mode_confirm_view())
+        return await show(await groups_view())
+
+    if section == "sys":
+        action = rest[0] if rest else ""
+        if action == "maint":
+            config = await db.get_config()
+            new_val = not config.get("maintenance_mode", False)
+            await db.update_config("maintenance_mode", new_val)
+            return await show(await system_view(f"✅ Maintenance is {'ON' if new_val else 'OFF'}"))
+        if action == "diag":
+            return await known_issues_check(client, callback)
+        if action == "restore":
+            text = (
+                "⬆ <b>Restore backup</b>\n\nSend the <code>.json</code> backup file as a document. "
+                "You will see every change before anything is applied.\n"
+                "Log channel, admin ID and source channels are never changed."
+            )
+            return await open_prompt(callback, "restore_config_file", text, _cancel_markup(SYSTEM), parse_mode=HTML)
+        return await show(await system_view())
+
+    return await show(await get_admin_menu_data())
+
+
+_ACTION_TOASTS = (
+    ("ad:ch:check", "Checking…"),
+    ("ad:sys:diag", "Checking…"),
+    ("ad:gt:links", "Refreshing…"),
+    ("ad:sys:maint", "Switching…"),
+    ("ad:grp:mode:y", "Switching…"),
+)
+
+
+def toast_for(data: str):
+    """Toast decided before any I/O (Telegram's answer deadline is short)."""
+    for prefix, toast in _ACTION_TOASTS:
+        if data == prefix:
+            return toast
+    if data.endswith(":chk"):
+        return "Checking…"
+    if data.endswith((":rmy", ":mode")):
+        return "Saving…"
+    return None
+
+
+@Client.on_callback_query(filters.regex(r"^ad:") & filters.user(ADMIN_ID))
+async def admin_router(client: Client, callback: CallbackQuery):
+    await answer_callback_safely(callback, toast_for(callback.data))
+    await route(client, callback, callback.data)
+
+
+# Callback names used by earlier panel versions. Old messages in chats still
+# carry them; each opens the screen that now holds that feature. None of them
+# performs an action by itself.
+LEGACY_ROUTES = {
+    "back_to_admin": ROOT,
+    "admin_cat_library": LIBRARY,
+    "admin_cat_appearance": LOOK,
+    "admin_cat_users": GATES,
+    "admin_cat_settings": GROUPS,  # Broadcast Center's Back still uses it
+    "admin_cat_health": SYSTEM,
+    "admin_toggle_maintenance": SYSTEM,
+    "admin_restore_config": SYSTEM,
+    "home_screen_menu": LOOK,
+    "releases_channel_menu": "ad:ch:rel",
+    "releases_channel_clear": "ad:ch:rel",
+    "db_chan_menu": "ad:ch:src",
+    "channel_health_check": "ad:ch:check",
+    "known_issues_check": "ad:sys:diag",
+    "verification_gates_menu": GATES,
+    "fsub_menu": GATES,
+    "fsub_refresh_links": GATES,
+    "req_fsub_menu": GATES,
+    "req_fsub_add": GATES,
+    "req_fsub_remove": GATES,
+    "req_fsub_interval": GATES,
+    "two_stage_menu": GATES,
+    "twostage_remove1": GATES,
+    "twostage_remove2": GATES,
+    "file_manager_menu": LIBRARY,
+    "fm_editname": LIBRARY,
+    "fm_bylang": LIBRARY,
+    "fm_migrate": LIBRARY,
+    "fm_delete_all_dupes": LIBRARY,
+    "fm_delete_all_dupes_confirm": LIBRARY,
+    "group_manager_menu": GROUPS,
+    "gm_list": GROUPS,
+    "gm_ban_prompt": GROUPS,
+    "gm_unban_prompt": GROUPS,
+    "gm_broadcast_prompt": GROUPS,
+    "gm_toggle_mode": "ad:grp:mode",
+    "edit_maingroup": "ad:ch:grp",
+    "edit_update": "ad:ch:rel",
+    "edit_updatechid": "ad:ch:rel",
+    "edit_releaseschannel": "ad:ch:rel",
+    "edit_requestchannel": "ad:ch:inbox",
+    "edit_logchannel": "ad:ch:log",
+    "edit_adddb": "ad:ch:src",
+    "edit_remdb": "ad:ch:src",
+    "edit_addfsub": GATES,
+    "edit_remfsub": GATES,
+    "edit_twostage1": GATES,
+    "edit_twostage2": GATES,
+    "edit_media": LOOK,
+    "edit_welcometext": LOOK,
+    "edit_captiontemplate": LOOK,
+    "edit_autodeletetime": LOOK,
+    "edit_restore_config": SYSTEM,
+}
+_LEGACY_PREFIX_ROUTES = {
+    "fm_migrate_confirm#": LIBRARY,
+    "fm_dupe_review#": LIBRARY,
+    "fm_dupe_delete#": LIBRARY,
+}
+
+
+def legacy_target(data: str) -> str:
+    if data in LEGACY_ROUTES:
+        return LEGACY_ROUTES[data]
+    for prefix, target in _LEGACY_PREFIX_ROUTES.items():
+        if data.startswith(prefix):
+            return target
+    return ROOT
+
+
+_LEGACY_PATTERN = (
+    r"^(?:"
+    + "|".join(re.escape(name) for name in LEGACY_ROUTES)
+    + r")$|^(?:"
+    + "|".join(re.escape(prefix) for prefix in _LEGACY_PREFIX_ROUTES)
+    + r")|^edit_\w+$"
+)
+
+
+@Client.on_callback_query(filters.regex(_LEGACY_PATTERN) & filters.user(ADMIN_ID))
+async def legacy_admin_callback(client: Client, callback: CallbackQuery):
+    await answer_callback_safely(callback)
+    await route(client, callback, legacy_target(callback.data))
+
+
+@Client.on_callback_query(filters.regex(r"^(?:ad:|admin_|fm_|gm_)") & filters.user(ADMIN_ID), group=5)
+async def unanswered_admin_tap(client: Client, callback: CallbackQuery):
+    """Safety net: an admin tap no handler answered lands on the root panel
+    instead of spinning (these prefixes skip the readiness gate's answer)."""
+    if getattr(callback, "_hub_answered", False):
+        return
+    await answer_callback_safely(callback)
+    await route(client, callback, ROOT)
 
 
 # ── DASHBOARD ────────────────────────────────────────────────────────────────
@@ -279,20 +952,12 @@ async def clear_releases_channel(client: Client, callback: CallbackQuery):
 
 @Client.on_message(filters.command("admin") & filters.private & filters.user(ADMIN_ID))
 async def admin_panel(client: Client, message: Message):
+    # A double-tapped /admin (or a re-delivered update) posts one panel only.
+    if not await local_state.claim_once("admin-panel-open", message.from_user.id, 3):
+        return
+    await _leave_prompt(client, message.from_user.id)
     text, markup = await get_admin_menu_data()
-    await message.reply_text(text=text, reply_markup=markup, reply_parameters=None, **_no_preview())
-
-
-@Client.on_callback_query(filters.regex(r"^back_to_admin$") & filters.user(ADMIN_ID))
-async def back_to_admin(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await _clear_state(callback.from_user.id)
-    text, markup = await get_admin_menu_data()
-    try:
-        await callback.message.edit_text(text=text, reply_markup=markup, **_no_preview())
-    except Exception:
-        # If the message is a media type (photo/video) we can't edit_text — send fresh
-        await callback.message.reply_text(text=text, reply_markup=markup, **_no_preview())
+    await message.reply_text(text=text, reply_markup=markup, reply_parameters=None, parse_mode=HTML, **_no_preview())
 
 
 # ── STATS ─────────────────────────────────────────────────────────────────────
@@ -323,7 +988,7 @@ def _analytics_markup(active="overview"):
             ],
             [
                 InlineKeyboardButton("↻ Refresh", callback_data=callbacks[active]),
-                InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin"),
+                back_btn(SYSTEM),
             ],
         ]
     )
@@ -480,761 +1145,191 @@ async def show_stats_health(client: Client, callback: CallbackQuery):
     await _show_analytics_page(callback, text, "health")
 
 
-# ── EDIT BUTTON DISPATCHER ───────────────────────────────────────────────────
+# ── CHANNEL HEALTH CHECK & DIAGNOSTICS ────────────────────────────────────────
+
+# health_monitor names the old edit flows; send each Fix to its new screen.
+_FIX_ROUTES = {
+    "edit_logchannel": "ad:ch:log",
+    "edit_requestchannel": "ad:ch:inbox",
+    "releases_channel_menu": "ad:ch:rel",
+    "db_chan_menu": "ad:ch:src",
+    "verification_gates_menu": GATES,
+}
 
 
-@Client.on_callback_query(filters.regex(r"^edit_") & filters.user(ADMIN_ID))
-async def handle_edit_buttons(client: Client, callback: CallbackQuery):
-    # split("_", 1) so names like "logchannel", "autodeletetime" never break
-    action = callback.data.split("_", 1)[1]
-    prompts = {
-        "maingroup": (
-            "💬 **Request Group**\n\n"
-            "Send the public or private Telegram group link shown as the "
-            "Request Group button. In-bot request tickets use Request Inbox instead.\n\n"
-            "Example: `https://t.me/YourRequestGroup`"
-        ),
-        "update": (
-            "📰 **New Releases Channel**\n\n"
-            "Send one channel link, @username or numeric ID. The bot must be an administrator."
-        ),
-        "releaseschannel": (
-            "📰 **New Releases Channel**\n\n"
-            "Send one channel link, @username or numeric ID. The bot will use the same "
-            "channel for automatic announcements and the user-facing New Releases button.\n\n"
-            "For a private channel you may send: `-1001234567890 https://t.me/+xxxx`"
-        ),
-        "adddb": ("➕ **Add Source Channel**\n\nSend the channel ID.\n\nExample: `-100123456789`"),
-        "remdb": ("➖ **Remove Source Channel**\n\nSend the channel ID."),
-        "media": ("🖼 **Home Media**\n\nSend the Catbox link for an image, GIF or MP4."),
-        "addfsub": (
-            "➕ **Add Required Channel**\n\n"
-            "Accepted formats:\n"
-            "`https://t.me/yourchannel`\n"
-            "`@yourchannel`\n"
-            "`-100123456789`\n"
-            "`-100123456789 https://t.me/+xxxx` — private chat\n\n"
-            "Bot must be **Admin** in that channel."
-        ),
-        "remfsub": ("➖ **Remove Required Channel**\n\nSend the channel ID or username."),
-        "twostage1": (
-            "➕ **Set Two-Stage Channel 1**\n\n"
-            "Send the channel in one of these formats:\n"
-            "`https://t.me/username` — public channel link\n"
-            "`@username` — public username\n"
-            "`-1001234567890` — numeric channel ID\n"
-            "`-1001234567890 https://t.me/+xxxx` — private ID and link\n\n"
-            "Bot must be **Admin** in that channel."
-        ),
-        "twostage2": (
-            "➕ **Set Two-Stage Channel 2**\n\n"
-            "Send the channel in one of these formats:\n"
-            "`https://t.me/username` — public channel link\n"
-            "`@username` — public username\n"
-            "`-1001234567890` — numeric channel ID\n"
-            "`-1001234567890 https://t.me/+xxxx` — private ID and link\n\n"
-            "Bot must be **Admin** in that channel."
-        ),
-        "welcometext": (
-            "📝 **Send me the new Home Message.**\n\n"
-            "**Tip:** You can use standard Telegram HTML tags (`<b>`, `<i>`, `<blockquote>`).\n"
-            "Type `{mention}` for an @-tag, `{first_name}` for their plain first name, "
-            "or `{total_files:,}` for the live file count."
-        ),
-        "logchannel": (
-            "🛠 **System Log Channel**\n\n"
-            "This is a numeric ID like `-100123456789`.\n"
-            "Make sure the bot is an **Admin** in that channel first."
-        ),
-        "requestchannel": (
-            "🎫 **Request Inbox**\n\n"
-            "Send the numeric channel ID where in-bot movie request tickets should arrive.\n\n"
-            "The bot must be an administrator. If this is not set, the System Log Channel "
-            "remains the compatibility fallback."
-        ),
-        "updatechid": (
-            "📰 **New Releases Channel**\n\n"
-            "Send one channel link, @username or numeric ID. The bot must be an administrator."
-        ),
-        "autodeletetime": (
-            "⏱ **Default Auto-Delete Time**\n\n"
-            "This is how long delivered files stay before deletion. Individual groups "
-            "can override this default in Group Manager.\n"
-            "Must be a number between `1` and `60`.\n"
-            "Current default: `5` minutes."
-        ),
-        "captiontemplate": (
-            "📝 **Delivery Caption**\n\n"
-            "This changes the text below every delivered file; it does not rename the Telegram file.\n\n"
-            "Available variables:\n"
-            "`{filename}` — Clean display name\n"
-            "`{raw_filename}` — Original indexed name\n"
-            "`{size}` — File size (e.g. 1.2GB)\n"
-            "`{quality}` — Quality (e.g. 1080p)\n"
-            "`{codec}` — Codec (e.g. HEVC)\n"
-            "`{lang}` — Language (e.g. Malayalam)\n"
-            "`{username}` — Bot username\n"
-            "`{delete_minutes}` — Auto-delete minutes\n\n"
-            "**Example:**\n"
-            "`🍿 {filename}\n⏳ Deletes in {delete_minutes} min — @{username}`\n\n"
-            "Send `clear` to reset to the default caption."
-        ),
-        "restore_config": (
-            "📤 **Send me the config backup JSON file.**\n\n"
-            "This must be a `.json` file exported with Export Backup."
-        ),
-    }
+async def channel_health_check(client, callback):
+    """Live check of every configured channel, with a Fix button per problem."""
+    from plugins.health_monitor import check_all_channels
 
-    prompt = prompts.get(action)
-    if not prompt:
-        await answer_callback_safely(callback, "⚠️ Unknown action.", show_alert=True)
-        return
-    await begin_prompt(callback, action, prompt)
-
-
-# ── FSUB MANAGER ─────────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^fsub_menu$") & filters.user(ADMIN_ID))
-async def show_fsub_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+    await nav(callback, "🩺 <b>Checking every channel…</b>", None, parse_mode=HTML)
     config = await db.get_config()
-    channels = config.get("fsub_channels", [])
-
-    text = "🔐 **Required Access Channels**\n\n"
-    if not channels:
-        text += "🔸 **Status:** ⚫ Disabled (No channels set).\n"
-    else:
-        text += f"🔸 **Status:** ✅ Active — `{len(channels)}` channel(s) enforced\n\n"
-        text += "📋 **Currently Enforced Channels:**\n"
-        for i, ch in enumerate(channels, 1):
-            # Handle both old int format and new dict format
-            if isinstance(ch, dict):
-                ch_id = ch.get("id", "?")
-                ch_type = ch.get("type", "join")
-                type_icon = "📢 Join"
-                text += f" {i}. `{ch_id}`  —  {type_icon}\n"
-            else:
-                text += f" {i}. `{ch}`  —  📢 Join\n"
-    text += "\nUsers must join every listed channel before receiving files."
-
-    markup = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("➕ Add Join Channel", callback_data="edit_addfsub")],
-            [InlineKeyboardButton("➖ Remove Channel", callback_data="edit_remfsub")],
-            [InlineKeyboardButton("♻️ Refresh Join Links", callback_data="fsub_refresh_links")],
-            [InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
+    checks = await check_all_channels(client, config)
+    report_text = "🩺 **Channel Check**\n\n" + "\n".join(c["text"] for c in checks)
+    rows, seen = [], set()
+    for check in checks:
+        target = _FIX_ROUTES.get(check.get("fix"), check.get("fix"))
+        if check["ok"] is not True and target and target not in seen:
+            seen.add(target)
+            rows.append([btn(f"🔧 Fix: {check['label']}", target)])
+    await _edit(callback, report_text[:4000], screen(rows, back=CHANNELS), parse_mode=None)
 
 
-# ── DATABASE CHANNELS MANAGER ─────────────────────────────────────────────────
+async def known_issues_check(client, callback):
+    """Cluster capacity, whitelist misconfiguration, stuck tasks, missing keys."""
+    from plugins.health_monitor import check_known_issues
 
-
-@Client.on_callback_query(filters.regex(r"^verification_gates_menu$") & filters.user(ADMIN_ID))
-async def show_verification_gates_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+    await nav(callback, "🧪 <b>Checking for known issues…</b>", None, parse_mode=HTML)
     config = await db.get_config()
-    gates = get_access_gates(config)
-    required = sum(gate["mode"] == "required" for gate in gates)
-    timed = len(gates) - required
-    lines = []
-    for index, gate in enumerate(gates, 1):
-        healthy, reason = access_gate_health(gate)
-        icon = "✅" if healthy else "⚠️"
-        mode = "Required" if gate["mode"] == "required" else "Timed"
-        interval = "15 min" if gate["mode"] == "required" else f"{gate['interval_seconds'] // 3600 or 1}h"
-        lines.append(
-            f"{icon} `{index}.` {mode} • `{gate.get('id') or 'Missing ID'}` • {interval}"
-            + ("" if healthy else f"\n   Fix: {reason}")
-        )
-    text = (
-        "🛡 **Access Gates**\n\n"
-        "One clear access system is used before every file delivery.\n"
-        f"Required: `{required}` • Timed: `{timed}`\n"
-        "Successful checks are cached, with a short grace period during Telegram outages.\n\n"
-        + ("\n".join(lines) if lines else "⚫ No access gates are active.")
-    )
-    markup = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("🔐 Required Channels", callback_data="fsub_menu")],
-            [InlineKeyboardButton("⏱ Timed Channels", callback_data="req_fsub_menu")],
-            [InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
-
-
-@Client.on_callback_query(filters.regex(r"^req_fsub_menu$") & filters.user(ADMIN_ID))
-async def show_req_fsub_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    config = await db.get_config()
-    channels = config.get("req_fsub_channels", [])
-    interval = int(config.get("req_fsub_interval_hours", 24))
-    text = (
-        f"⏱ **Timed Access Channels**\n\n"
-        f"Users verify all configured timed channels once every **{interval}h**.\n"
-        f"Required channels remain separate and are checked more often.\n\n"
-        f"**Channels ({len(channels)}/5):**\n"
-    )
-    for i, entry in enumerate(channels, 1):
-        ch_id = entry.get("id") if isinstance(entry, dict) else entry
-        text += f"`{i}.` `{ch_id}`\n"
-    if not channels:
-        text += "None configured yet.\n"
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("➕ Add Channel", callback_data="req_fsub_add"),
-                InlineKeyboardButton("➖ Remove", callback_data="req_fsub_remove"),
-            ],
-            [InlineKeyboardButton("⏱ Set Interval", callback_data="req_fsub_interval")],
-            [InlineKeyboardButton("‹ Verification", callback_data="verification_gates_menu")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
-
-
-@Client.on_callback_query(filters.regex(r"^req_fsub_add$") & filters.user(ADMIN_ID))
-async def req_fsub_add_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(
-        callback,
-        "req_fsub_add",
-        "➕ **Add Timed Access Channel**\n\n"
-        "Use a public link, @username, numeric ID, or private ID and link:\n"
-        "`https://t.me/username`\n"
-        "`@username`\n"
-        "`-1001234567890`\n"
-        "`-1001234567890 https://t.me/+xxxx`\n\n"
-        "The bot must already be an administrator. A private invite link alone "
-        "does not reveal its chat ID.",
-    )
-
-
-@Client.on_callback_query(filters.regex(r"^req_fsub_remove$") & filters.user(ADMIN_ID))
-async def req_fsub_remove_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(callback, "req_fsub_remove", "➖ **Remove Channel**\n\nSend the channel ID.")
-
-
-@Client.on_callback_query(filters.regex(r"^req_fsub_interval$") & filters.user(ADMIN_ID))
-async def req_fsub_interval_prompt(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    config = await db.get_config()
-    current = int(config.get("req_fsub_interval_hours", 24))
-    await begin_prompt(
-        callback,
-        "req_fsub_interval",
-        f"⏱ **Send interval in hours** between prompts per user.\n\n"
-        f"Current: `{current}h` • Example: `24` means once per day.",
-    )
-
-
-# ── TWO-STAGE VERIFICATION MANAGER ────────────────────────────────────────────
-# Real, sequential 2-channel gate — see plugins/req_fsub.py's module
-# docstring for the full design. Both slots must be set for the gate to be
-# active; leaving either one unset makes it a no-op (fails open), matching
-# how every other optional channel-gate in this bot behaves.
-
-
-def _fmt_two_stage_slot(entry):
-    if not entry:
-        return "Not set"
-    cid = entry.get("id") if isinstance(entry, dict) else entry
-    return f"`{cid}`"
-
-
-@Client.on_callback_query(filters.regex(r"^two_stage_menu$") & filters.user(ADMIN_ID))
-async def show_two_stage_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    config = await db.get_config()
-    channels = config.get("two_stage_channels", [])
-    ch1 = channels[0] if len(channels) > 0 else None
-    ch2 = channels[1] if len(channels) > 1 else None
-    active = bool(ch1 and ch2)
-
-    text = (
-        f"🔐🔐 **Two-Stage Verification**\n\n"
-        f"Requires joining 2 channels in sequence — each step is a real "
-        f"membership check via Telegram, not just a tap — before a file is "
-        f"delivered. Verified users are cached for **30 minutes** so they "
-        f"aren't re-prompted on every file in that window.\n\n"
-        f"🔸 **Status:** {'✅ Active' if active else '⚫ Incomplete — both channels needed'}\n\n"
-        f"**Channel 1:** {_fmt_two_stage_slot(ch1)}\n"
-        f"**Channel 2:** {_fmt_two_stage_slot(ch2)}"
-    )
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("✏️ Set Channel 1", callback_data="edit_twostage1"),
-                InlineKeyboardButton("✏️ Set Channel 2", callback_data="edit_twostage2"),
-            ],
-            [
-                InlineKeyboardButton("🗑 Remove Channel 1", callback_data="twostage_remove1"),
-                InlineKeyboardButton("🗑 Remove Channel 2", callback_data="twostage_remove2"),
-            ],
-            [InlineKeyboardButton("‹ Verification", callback_data="verification_gates_menu")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
-
-
-@Client.on_callback_query(filters.regex(r"^twostage_remove(1|2)$") & filters.user(ADMIN_ID))
-async def two_stage_remove(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    slot = int(callback.data[-1])
-    await db.remove_two_stage_channel(slot)
-    await answer_callback_safely(callback, f"✅ Channel {slot} removed.", show_alert=False)
-    await show_two_stage_menu(client, callback)
-
-
-@Client.on_callback_query(filters.regex(r"^db_chan_menu$") & filters.user(ADMIN_ID))
-async def show_db_chan_menu(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    config = await db.get_config()
-    channels = config.get("db_channels", [])
-    env_channel = int(os.getenv("DATABASE_CHANNEL_ID", "0") or 0)
-
-    text = "📚 **Source Channels**\n\nNew media posted in these channels is indexed automatically:\n\n"
-    if env_channel:
-        text += f"Environment fallback: `{env_channel}`\n"
-    if channels:
-        text += "Control Center channels:\n"
-        for i, ch in enumerate(channels, 1):
-            text += f" {i}. `{ch}`\n"
-    if not env_channel and not channels:
-        text += "⚠️ No source channel is configured.\n"
-    text += (
-        "\nThe environment fallback cannot be removed here; change "
-        "`DATABASE_CHANNEL_ID` in your hosting panel."
-    )
-
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("➕ Add Channel", callback_data="edit_adddb"),
-                InlineKeyboardButton("➖ Remove Channel", callback_data="edit_remdb"),
-            ],
-            [InlineKeyboardButton("Live indexing & posts", callback_data="live_status")],
-            [InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")],
-        ]
-    )
-    await callback.message.edit_text(text, reply_markup=markup)
-    await answer_callback_safely(callback)
+    findings = await check_known_issues(client, config)
+    report_text = "🧪 **Diagnostics**\n\n" + "\n\n".join(f["text"] for f in findings)
+    await _edit(callback, report_text[:4000], screen([], back=SYSTEM), parse_mode=None)
 
 
 # ── INPUT CATCHER ─────────────────────────────────────────────────────────────
 
-# The exact set of state strings this handler's own if/elif chain below
-# recognizes. plugins/admin.py registers first in plugin load order (see
-# bot.py's plugins=dict(root="plugins") -> Pyrogram sorts plugin files
-# alphabetically), so — unlike file_manager.py's "fm_" and group_manager.py's
-# "gm_" prefixed states, which correctly ContinuePropagate past each other —
-# this handler used to fall through any *unrecognized* truthy state straight
-# to an unconditional StopPropagation, silently swallowing every fm_*/gm_*
-# admin input before file_manager.py or group_manager.py ever saw it. Keep
-# this set in sync with the state strings the elif chain below checks.
-_OWN_STATES = {
-    "maingroup",
-    "update",
-    "releaseschannel",
-    "requestchannel",
-    "adddb",
-    "remdb",
-    "media",
-    "addfsub",
-    "remfsub",
-    "twostage1",
-    "twostage2",
-    "welcometext",
-    "logchannel",
-    "updatechid",
-    "autodeletetime",
-    "captiontemplate",
-    "restore_config",
-    "req_fsub_add",
-    "req_fsub_remove",
-    "req_fsub_interval",
-}
+
+def _is_own_state(state) -> bool:
+    return bool(state) and (state.startswith("ad_") or state == "restore_config_file")
 
 
 @Client.on_message(
     filters.private
-    & filters.text
     & filters.user(ADMIN_ID)
-    & ~filters.command(
-        [
-            "start",
-            "admin",
-            "ban",
-            "unban",
-            "reset_db",
-            "reset_index_progress",
-            "broadcast",
-            "broadcast_status",
-            "cancel",
-        ]
-    ),
-    group=-1,  # must win the race against filter.py's auto_filter (default group 0),
-    # which matches any plain text and never ContinuePropagates — see
-    # file_manager.py's / group_manager.py's / updater.py's matching state
-    # catch-alls, all pinned to the same group for the same reason.
+    & (filters.text | filters.forwarded | filters.chat_shared),
+    group=-1,  # must win the race against filter.py's auto_filter (default group 0)
+    # and bulk_indexer's forward handler, which never ContinuePropagate.
 )
 async def catch_admin_input(client: Client, message: Message):
     admin_id = message.from_user.id
     state = await _get_state(admin_id)
-
-    if not state or state not in _OWN_STATES:
+    if not _is_own_state(state):
         raise ContinuePropagation
 
-    async def respond(text, **kwargs):
-        """Finish the active prompt in place instead of stacking a new bubble."""
-        await finish_prompt(
-            client,
-            admin_id,
-            text,
-            back_callback="back_to_admin",
-            back_label="‹ Control Center",
-            fallback_message=message,
-            reply_markup=kwargs.pop("reply_markup", _BACK_BTN),
-            parse_mode=kwargs.pop("parse_mode", None),
-        )
+    text = message.text or ""
+    # Bot commands (/stats, /help, /release_*, …) are never a typed value.
+    if text.startswith("/"):
+        raise ContinuePropagation
+    kind, _, arg = state.partition(":")
+    channel_prompt = kind in {"ad_ch", "ad_gate"}
+    if not channel_prompt and not text:
+        raise ContinuePropagation  # e.g. a forwarded file for the bulk indexer
 
-    if message.text.lower() in ("/cancel", "cancel"):
+    if text.strip().casefold() == "cancel":
+        await drop_picker(client, admin_id)
         await restore_prompt(client, admin_id, fallback_message=message)
-        await delete_prompt_input(message)
+        await remove_input(message)
         raise StopPropagation
 
-    # ── STATE HANDLERS ────────────────────────────────────────────────────────
+    await remove_input(message)
 
-    if state == "maingroup":
-        await db.update_config("main_group", message.text.strip())
-        await respond("✅ **Main Group Link Successfully Updated!**", reply_markup=_BACK_BTN)
+    async def show(view, keep=False):
+        body, markup = view
+        if not keep:
+            await drop_picker(client, admin_id)
+        await edit_prompt(client, admin_id, body, markup, parse_mode=HTML, keep=keep, fallback=message)
 
-    elif state in {"update", "updatechid", "releaseschannel"}:
-        raw = message.text.strip()
+    if kind == "ad_ch" and arg in CHANNEL_ROLES:
         try:
+            identifier, supplied_link = channel_ref(message)
+            verified = await check_channel(
+                client,
+                identifier,
+                need_post=arg in POST_ROLES,
+                want_link=arg == "rel",
+                supplied_link=supplied_link,
+            )
+        except ChannelConfigurationError as error:
+            await show((channel_prompt_text(arg, str(error)), _cancel_markup(f"ad:ch:{arg}")), keep=True)
+            raise StopPropagation
+        try:
+            await save_channel_role(arg, verified)
+        except Exception as error:
+            reference = report_internal_error(logger, "admin_save_channel", error)
+            await show((channel_prompt_text(arg, f"Could not save. Reference: {reference}"), _cancel_markup(f"ad:ch:{arg}")), keep=True)
+            raise StopPropagation
+        await show(await role_view(arg, f"✅ Saved: <b>{_html(verified.title)}</b>"))
+
+    elif kind == "ad_link" and arg in LINK_ROLES:
+        link = clean_tme_link(text)
+        if not link:
+            await show((link_prompt_text(arg, "That is not a https://t.me/… link."), _cancel_markup(f"ad:ch:{arg}")), keep=True)
+            raise StopPropagation
+        await db.update_config("main_group" if arg == "grp" else "main_channel_link", link)
+        await show(await role_view(arg, "✅ Link saved"))
+
+    elif kind == "ad_gate" and arg in {"required", "timed"}:
+        try:
+            identifier, supplied_link = channel_ref(message)
+            raw = f"{identifier} {supplied_link}" if supplied_link else str(identifier)
             verified = await resolve_request_fsub_channel(client, raw)
-            await db.update_config_fields(
-                {
-                    "update_channel_id": verified.chat_id,
-                    "update_channel": verified.link,
-                    "release_posts_enabled": False,
-                    "release_preview_destination": 0,
-                }
+            gates = add_gate(
+                editable_gates(await db.get_config()),
+                new_gate(verified.chat_id, verified.link, verified.title, arg),
             )
-            await respond(
-                "✅ <b>New Releases Channel Updated</b>\n\n"
-                f"📰 <b>{_html(verified.title)}</b>\n"
-                f"🆔 <code>{verified.chat_id}</code>\n\n"
-                "Automatic announcements and user buttons now use this one channel.",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
+        except (ChannelConfigurationError, ValueError) as error:
+            body = (
+                f"➕ <b>Add {'Required' if arg == 'required' else 'Timed'} gate</b>\n\n"
+                "Pick, paste or forward the channel again.\n\n"
+                f"⚠️ {_html(str(error))}"
             )
-        except ChannelConfigurationError as error:
-            await respond(
-                "❌ <b>New Releases Channel Not Updated</b>\n\n"
-                f"{_html(str(error))}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
+            await show((body, _cancel_markup(GATES)), keep=True)
+            raise StopPropagation
+        await save_gates(gates)
+        await show(await gates_view(f"✅ Gate added: <b>{_html(verified.title)}</b>"))
 
-    elif state == "adddb":
+    elif kind == "ad_gate_iv":
         try:
-            from plugins.live_library import store, validate_source
-
-            ch_val = await resolve_channel_id(client, message.text.strip())
-            await validate_source(client, ch_val)
-            await db.add_db_channel(ch_val)
-            await store().watch(ch_val)
-            await respond(
-                f"✅ **Database Channel `{ch_val}` Added!**\n"
-                f"Any movie uploaded there will now be auto-indexed.",
-                reply_markup=_BACK_BTN,
-            )
-        except ValueError as error:
-            await respond(
-                f"❌ <b>Source Channel Not Added</b>\n\n{_html(str(error))}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except Exception as error:
-            reference = report_internal_error(logger, "admin_add_db_channel", error)
-            await respond(
-                f"❌ **Failed!** Make sure I am an Admin in that channel.\nReference: `{reference}`",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "remdb":
-        try:
-            ch_val = int(message.text.strip())
-            env_channel = int(os.getenv("DATABASE_CHANNEL_ID", "0") or 0)
-            if ch_val == env_channel:
-                await respond(
-                    "⚠️ **Environment Source Not Removed**\n\n"
-                    "This channel comes from `DATABASE_CHANNEL_ID`. Remove or change it "
-                    "in your hosting panel, then restart the bot.",
-                    reply_markup=_BACK_BTN,
-                )
-                return
-            await db.remove_db_channel(ch_val)
-            await respond(f"✅ **Channel `{ch_val}` Removed.**", reply_markup=_BACK_BTN)
-        except ValueError:
-            await respond(
-                "❌ Invalid channel ID. Must be a number like `-100123456789`.", reply_markup=_BACK_BTN
-            )
-
-    elif state == "media":
-        await db.update_config("start_media", message.text.strip())
-        await respond("✅ **Home Media Updated!**", reply_markup=_BACK_BTN)
-
-    elif state == "welcometext":
-        await db.update_config("welcome_text", message.text)
-        await respond(
-            "✅ **Home Text Updated!**\n\nType /start to see it live.", reply_markup=_BACK_BTN
-        )
-
-    elif state == "addfsub":
-        raw = message.text.strip()
-        try:
-            verified = await resolve_request_fsub_channel(client, raw)
-            await db.add_fsub_channel(verified.chat_id, verified.link)
-
-            await respond(
-                "✅ <b>Required Channel Added</b>\n\n"
-                f"📢 <b>{_html(verified.title)}</b>\n"
-                f"🆔 <code>{verified.chat_id}</code>\n"
-                f"🔗 <code>{_html(verified.link)}</code>\n\n"
-                "Users must join this channel to use the bot.",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except ChannelConfigurationError as error:
-            logger.info("Required access channel rejected: %s", error)
-            await respond(
-                "❌ <b>Required Channel Not Added</b>\n\n"
-                f"{_html(str(error))}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except Exception as error:
-            reference = report_internal_error(logger, "admin_add_fsub", error)
-            await respond(
-                "❌ **Could not resolve channel.**\n\n"
-                "Make sure the bot is a member/admin in that channel.\n"
-                f"Reference: `{reference}`",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "remfsub":
-        raw = message.text.strip()
-        try:
-            ch_val = await resolve_channel_id(client, raw)
-            removed = await db.remove_fsub_channel(ch_val)
-            if removed:
-                await respond(f"✅ **Required channel `{ch_val}` removed.**", reply_markup=_BACK_BTN)
-            else:
-                await respond(
-                    f"ℹ️ **Channel `{ch_val}` was not in Required Access.**",
-                    reply_markup=_BACK_BTN,
-                )
-        except ChannelConfigurationError as error:
-            await respond(f"❌ **Channel not removed.**\n\n{str(error)}", reply_markup=_BACK_BTN)
-
-    elif state in ("twostage1", "twostage2"):
-        raw = message.text.strip()
-        slot = 1 if state == "twostage1" else 2
-        try:
-            verified = await resolve_request_fsub_channel(client, raw)
-            await db.set_two_stage_channel(slot, verified.chat_id, verified.link)
-
-            await respond(
-                f"✅ <b>Two-Stage Channel {slot} Set</b>\n\n"
-                f"📢 <b>{_html(verified.title)}</b>\n"
-                f"🆔 <code>{verified.chat_id}</code>\n"
-                f"🔗 <code>{_html(verified.link)}</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except ChannelConfigurationError as error:
-            logger.info("Two-stage channel rejected: %s", error)
-            await respond(
-                f"❌ <b>Two-Stage Channel {slot} Not Set</b>\n\n{_html(str(error))}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except Exception as error:
-            reference = report_internal_error(logger, "admin_set_two_stage", error)
-            await respond(
-                "❌ **Could not resolve channel.**\n\n"
-                "Make sure the bot is a member/admin in that channel.\n"
-                f"Reference: `{reference}`",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "autodeletetime":
-        raw = message.text.strip()
-        try:
-            minutes = int(raw)
-            if not 1 <= minutes <= 60:
-                await respond(
-                    "❌ **Invalid value.** Must be between 1 and 60 minutes.", reply_markup=_BACK_BTN
-                )
-            else:
-                await db.update_config("auto_delete_time", minutes * 60)
-                await respond(
-                    f"✅ **Default Auto-Delete Updated!**\n\n"
-                    f"Files will now be deleted **{minutes} minute(s)** after sending "
-                    "unless a group override is configured.",
-                    reply_markup=_BACK_BTN,
-                )
-        except ValueError:
-            await respond("❌ **Invalid format.** Send a plain number like `5`.", reply_markup=_BACK_BTN)
-
-    elif state == "captiontemplate":
-        raw = message.text.strip()
-        if raw.lower() == "clear":
-            await db.update_config("file_caption_template", "")
-            await respond(
-                "✅ **Delivery Caption Reset**\n\nAll delivered files will use the default caption.",
-                reply_markup=_BACK_BTN,
-            )
-        else:
-            await db.update_config("file_caption_template", raw)
-            await respond(
-                "✅ **Delivery Caption Updated**\n\n"
-                "The template now applies whenever any existing or new file is delivered.",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "restore_config":
-        await respond(
-            "⚠️ To restore config, please send the JSON file as a document attachment, "
-            "not as text. Use the restore callback button and attach your backup file.",
-            reply_markup=_BACK_BTN,
-        )
-
-    elif state == "logchannel":
-        raw = message.text.strip()
-        try:
-            ch_val = int(raw)
-            await client.get_chat(ch_val)
-            await db.update_config("log_channel", ch_val)
-            await respond(
-                f"✅ **Log Channel Updated!**\n\n"
-                f"New Log Channel ID: `{ch_val}`\n"
-                f"All system logs and user alerts will now be sent there.",
-                reply_markup=_BACK_BTN,
-            )
-        except ValueError:
-            await respond(
-                "❌ **Invalid format!** Log Channel ID must be a number like `-100123456789`.",
-                reply_markup=_BACK_BTN,
-            )
-        except Exception as error:
-            reference = report_internal_error(logger, "admin_set_log_channel", error)
-            await respond(
-                "❌ **Cannot access that channel!**\n"
-                "Make sure the bot is an **Admin** there first.\n"
-                f"Reference: `{reference}`",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "requestchannel":
-        raw = message.text.strip()
-        try:
-            ch_val = int(raw)
-            await client.get_chat(ch_val)
-            member = await client.get_chat_member(ch_val, client.me.id)
-            if member.status.name not in {"ADMINISTRATOR", "OWNER", "CREATOR"}:
-                raise ValueError("Make the bot an administrator in that channel first")
-            await db.update_config("request_channel_id", ch_val)
-            await respond(
-                f"✅ **Request Inbox Updated!**\n\n"
-                f"Movie request tickets will now arrive in `{ch_val}`.",
-                reply_markup=_BACK_BTN,
-            )
-        except ValueError:
-            await respond(
-                "❌ **Request Inbox Not Updated**\n\n"
-                "Send a numeric channel ID and make the bot an administrator there.",
-                reply_markup=_BACK_BTN,
-            )
-        except Exception as error:
-            reference = report_internal_error(logger, "admin_set_request_channel", error)
-            await respond(
-                "❌ **Cannot access that channel!**\n"
-                "Make sure the bot is an **Admin** there first.\n"
-                f"Reference: `{reference}`",
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "req_fsub_add":
-        raw = message.text.strip()
-        try:
-            verified = await resolve_request_fsub_channel(client, raw)
-            ok, msg_r = await db.add_req_fsub_channel(
-                verified.chat_id,
-                verified.link,
-                verified.title,
-            )
-            if not ok:
-                raise ChannelConfigurationError(msg_r)
-            await respond(
-                "✅ <b>Timed Access Channel Added</b>\n\n"
-                f"📢 <b>{_html(verified.title)}</b>\n"
-                f"🆔 <code>{verified.chat_id}</code>\n"
-                f"🔗 <code>{_html(verified.link)}</code>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-        except ChannelConfigurationError as exc:
-            logger.info("Timed access channel rejected: %s", exc)
-            await respond(
-                f"❌ <b>Timed Access Channel Not Added</b>\n\n{_html(str(exc))}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=_BACK_BTN,
-            )
-
-    elif state == "req_fsub_remove":
-        raw = message.text.strip()
-        try:
-            ch_val = await resolve_channel_id(client, raw)
-            removed = await db.remove_req_fsub_channel(ch_val)
-            if removed:
-                await respond(f"✅ Timed access channel `{ch_val}` removed.", reply_markup=_BACK_BTN)
-            else:
-                await respond(
-                    f"ℹ️ **Channel `{ch_val}` was not in Timed Access.**",
-                    reply_markup=_BACK_BTN,
-                )
-        except ChannelConfigurationError as error:
-            await respond(f"❌ **Channel not removed.**\n\n{str(error)}", reply_markup=_BACK_BTN)
-
-    elif state == "req_fsub_interval":
-        try:
-            hours = int(message.text.strip())
-            if hours < 1:
+            hours = int(text.strip())
+            if not 1 <= hours <= 720:
                 raise ValueError
-            await db.update_config("req_fsub_interval_hours", hours)
-            await respond(
-                f"✅ Interval set to `{hours}h`.\nUsers will see the prompt once every {hours} hour(s).",
-                reply_markup=_BACK_BTN,
-            )
         except ValueError:
-            await respond("❌ Send a number like `24`.", reply_markup=_BACK_BTN)
+            body = "⏱ <b>Gate interval</b>\n\nSend whole hours from 1 to 720.\n\n⚠️ That is not a valid number."
+            await show((body, _cancel_markup(f"ad:gt:k:{arg}")), keep=True)
+            raise StopPropagation
+        config = await db.get_config()
+        await save_gates(set_gate_interval(editable_gates(config), arg, hours * 3600))
+        await show(await gate_view(arg, f"✅ Interval set to {hours}h"))
 
-    await restore_prompt(client, admin_id)
+    elif kind == "ad_look" and arg in LOOK_FIELDS:
+        config = await db.get_config()
+        raw = text.strip()
+        if arg == "welcome":
+            await db.update_config("welcome_text", text)
+            note = "✅ Home text saved. Send /start to see it."
+        elif arg == "media":
+            await db.update_config("start_media", raw)
+            note = "✅ Home media saved"
+        elif arg == "caption":
+            await db.update_config("file_caption_template", "" if raw.casefold() == "clear" else raw)
+            note = "✅ Delivery caption " + ("reset" if raw.casefold() == "clear" else "saved")
+        else:
+            try:
+                minutes = int(raw)
+                if not 1 <= minutes <= 60:
+                    raise ValueError
+            except ValueError:
+                await show((look_prompt_text(arg, config, "Send a whole number from 1 to 60."), _cancel_markup(LOOK)), keep=True)
+                raise StopPropagation
+            await db.update_config("auto_delete_time", minutes * 60)
+            note = f"✅ Auto-delete set to {minutes} min"
+        await show(await look_view(note))
+
+    elif state == "restore_config_file":
+        body = "⬆ <b>Restore backup</b>\n\n⚠️ Send the backup as a <code>.json</code> document, not as text."
+        await show((body, _cancel_markup(SYSTEM)), keep=True)
+
+    else:
+        await _leave_prompt(client, admin_id)
     raise StopPropagation
 
 
 # ── EXPLICIT /cancel COMMAND ─────────────────────────────────────────────────
 # Handles /cancel as a real command so it NEVER leaks to filter.py as a search query.
-# This is registered with group=0 (highest priority) so it fires first.
 
 
 @Client.on_message(filters.command("cancel") & filters.private & filters.user(ADMIN_ID), group=0)
 async def cancel_cmd(client: Client, message: Message):
+    await drop_picker(client, message.from_user.id)
     restored = await restore_prompt(client, message.from_user.id, fallback_message=message)
     if not restored:
         await _clear_state(message.from_user.id)
@@ -1273,9 +1368,6 @@ async def unban_user_cmd(client: Client, message: Message):
 
 
 # ── DELETION COMMANDS ─────────────────────────────────────────────────────────
-
-# /purge_cams removed — use File Manager → Bulk Delete with pattern "CAM|PreDVD|HDCAM"
-# A "Quick Purge CAMs" shortcut is available in the File Manager for one-tap CAM purge.
 
 
 @Client.on_message(filters.command("reset_index_progress") & filters.private & filters.user(ADMIN_ID))
@@ -1394,153 +1486,6 @@ async def help_cmd(client: Client, message: Message):
         await db.schedule_deletion(message.chat.id, message.id, 30)
 
 
-# ── FSub REFRESH JOIN LINKS ──────────────────────────────────────────────────
-# Re-resolves public links and creates fresh direct-join links for private
-# chats. Existing valid links are not revoked as a side effect.
-
-
-@Client.on_callback_query(filters.regex(r"^fsub_refresh_links$") & filters.user(ADMIN_ID))
-async def fsub_refresh_links(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    await callback.message.edit_text("♻️ **Refreshing join channel links...**")
-
-    config = await db.get_config()
-    pools = (
-        ("fsub_channels", db.update_fsub_channel_link),
-        ("req_fsub_channels", db.update_req_fsub_link),
-        ("two_stage_channels", db.update_two_stage_channel_link),
-    )
-
-    refreshed, skipped = 0, 0
-    for key, save_link in pools:
-        for entry in config.get(key, []):
-            if isinstance(entry, dict):
-                ch_id = entry.get("id")
-                ch_type = entry.get("type", "join")
-            else:
-                ch_id = entry
-                ch_type = "join"
-
-            if ch_type != "join" or not ch_id:
-                skipped += 1
-                continue
-
-            try:
-                chat = await client.get_chat(ch_id)
-                username = getattr(chat, "username", None)
-                if username:
-                    new_link = f"https://t.me/{username}"
-                else:
-                    invite = await client.create_chat_invite_link(
-                        int(chat.id),
-                        creates_join_request=False,
-                    )
-                    new_link = invite.invite_link
-                await save_link(ch_id, new_link)
-                refreshed += 1
-            except Exception as error:
-                report_internal_error(logger, "admin_refresh_invite", error, channel_id=ch_id)
-                skipped += 1
-
-    markup = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("‹ Subscription", callback_data="fsub_menu")]]
-    )
-    await callback.message.edit_text(
-        f"♻️ **Links Refreshed!**\n\n"
-        f"✅ Refreshed: `{refreshed}` join channel(s)\n"
-        f"⏭ Skipped: `{skipped}` (invalid entries or errors)\n\n"
-        f"New prompts will use the refreshed links. Existing valid links were not revoked.",
-        reply_markup=markup,
-    )
-
-
-# ── CHANNEL HEALTH CHECK ──────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^channel_health_check$") & filters.user(ADMIN_ID))
-async def channel_health_check(client: Client, callback: CallbackQuery):
-    """Uses shared check_all_channels() from health_monitor — no duplicate logic."""
-    await answer_callback_safely(callback)
-    from plugins.health_monitor import check_all_channels
-
-    await callback.message.edit_text("🔍 **Running channel health check...**")
-
-    config = await db.get_config()
-    checks = await check_all_channels(client, config)
-
-    report_text = "🔍 **Channel Health Report**\n\n" + "\n".join(c["text"] for c in checks)
-
-    # One "Fix" button per failing/unconfigured channel — jumps straight into
-    # the relevant edit flow instead of making the admin navigate back
-    # through the menu to find it. Multiple DB/FSub channel failures all
-    # point at the same manager screen, so that button is only offered once.
-    buttons = []
-    seen_fix_targets = set()
-    for c in checks:
-        fix = c.get("fix")
-        if c["ok"] is not True and fix and fix not in seen_fix_targets:
-            seen_fix_targets.add(fix)
-            buttons.append([InlineKeyboardButton(f"🔧 Fix: {c['label']}", callback_data=fix)])
-
-    buttons.append(
-        [InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")]
-    )
-    markup = InlineKeyboardMarkup(buttons)
-
-    try:
-        await callback.message.edit_text(report_text, reply_markup=markup)
-    except Exception:
-        await callback.message.edit_text(report_text[:4000] + "\n...", reply_markup=markup)
-
-
-# ── KNOWN ISSUES ──────────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^known_issues_check$") & filters.user(ADMIN_ID))
-async def known_issues_check(client: Client, callback: CallbackQuery):
-    """Live status tile — cluster capacity, whitelist-mode misconfiguration,
-    verification-gate stacking, stuck indexer tasks, missing TMDB key.
-    Uses shared check_known_issues() from health_monitor."""
-    await answer_callback_safely(callback)
-    from plugins.health_monitor import check_known_issues
-
-    await callback.message.edit_text("🔍 **Checking for known issues...**")
-
-    config = await db.get_config()
-    findings = await check_known_issues(client, config)
-    report_text = "⚠️ **Known Issues**\n\n" + "\n\n".join(f["text"] for f in findings)
-
-    markup = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("‹ Control Center", callback_data="back_to_admin")]]
-    )
-    try:
-        await callback.message.edit_text(report_text, reply_markup=markup)
-    except Exception:
-        await callback.message.edit_text(report_text[:4000] + "\n...", reply_markup=markup)
-
-
-# ── CLOSE PANEL ───────────────────────────────────────────────────────────────
-# Only one close_data handler exists — the duplicate in bulk_indexer.py is removed.
-
-# ── MAINTENANCE MODE TOGGLE ──────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^admin_toggle_maintenance$") & filters.user(ADMIN_ID))
-async def toggle_maintenance(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
-    config = await db.get_config()
-    current = config.get("maintenance_mode", False)
-    new_val = not current
-    await db.update_config("maintenance_mode", new_val)
-    status = (
-        "🔧 **Maintenance Mode ON**\n\nUsers will see the maintenance message."
-        if new_val
-        else "✅ **Maintenance Mode OFF**\n\nBot is live again."
-    )
-    await answer_callback_safely(callback, f"{'ON' if new_val else 'OFF'}", show_alert=False)
-    await callback.message.reply_text(status, reply_markup=_BACK_BTN)
-
-
 # ── EXPORT CONFIG ─────────────────────────────────────────────────────────────
 
 
@@ -1549,30 +1494,17 @@ async def export_config(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback, "📥 Preparing export...", show_alert=False)
     config_data = await db.export_config()
     config_json = json.dumps(config_data, indent=2, default=str)
-    import io
 
     buf = io.BytesIO(config_json.encode())
     buf.name = "bot_config_backup.json"
     await callback.message.reply_document(
         document=buf,
         caption=f"📥 **{BRAND} Config Backup**\n\nPrivate invite links are redacted. "
-        "Use Restore Config to apply the remaining settings.",
+        "Use Restore backup to apply the remaining settings.",
     )
 
 
 # ── RESTORE CONFIG ────────────────────────────────────────────────────────────
-
-
-@Client.on_callback_query(filters.regex(r"^admin_restore_config$") & filters.user(ADMIN_ID))
-async def restore_config_prompt(client: Client, callback: CallbackQuery):
-    await begin_prompt(
-        callback,
-        "restore_config_file",
-        "📤 **Restore Config**\n\n"
-        "Send me the `.json` backup file as a **document attachment**.\n\n"
-        "⚠️ This will overwrite your current settings (except log channel, "
-        "admin ID, and DB channels which are always protected).",
-    )
 
 
 @Client.on_message(filters.private & filters.document & filters.user(ADMIN_ID))
@@ -1582,15 +1514,16 @@ async def handle_config_restore_file(client: Client, message: Message):
         # Not a config restore — let the message propagate to other handlers (e.g. forward_indexer)
         raise ContinuePropagation
 
+    sys_back = screen([], back=SYSTEM)
     file_name = message.document.file_name or ""
     if not file_name.casefold().endswith(".json"):
-        return await message.reply_text("❌ Please send a `.json` file.", reply_markup=_BACK_BTN)
+        return await message.reply_text("❌ Please send a `.json` file.", reply_markup=sys_back)
 
     file_size = message.document.file_size
     if file_size is None or file_size > MAX_CONFIG_BACKUP_BYTES:
         return await message.reply_text(
             f"Backup must report a size no larger than {MAX_CONFIG_BACKUP_BYTES // 1024} KiB.",
-            reply_markup=_BACK_BTN,
+            reply_markup=sys_back,
         )
 
     await _clear_state(message.from_user.id)
@@ -1609,7 +1542,7 @@ async def handle_config_restore_file(client: Client, message: Message):
         if not changes:
             return await message.reply_text(
                 "No configuration changes were found in this backup.",
-                reply_markup=_BACK_BTN,
+                reply_markup=sys_back,
             )
 
         await local_state.set_json(
@@ -1631,48 +1564,68 @@ async def handle_config_restore_file(client: Client, message: Message):
             ),
         )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        await message.reply_text(f"Invalid config backup: {exc}", reply_markup=_BACK_BTN)
+        await message.reply_text(f"Invalid config backup: {exc}", reply_markup=sys_back)
     except Exception:
         logger.exception("Config restore preview failed")
         await message.reply_text(
             "Config restore preview failed. No settings were changed.",
-            reply_markup=_BACK_BTN,
+            reply_markup=sys_back,
         )
     finally:
         if file_bytes is not None:
             file_bytes.close()
 
 
+async def resync_release_channel(client, link: str, current_id: int) -> str:
+    """A restored New Releases link must point posts at the same channel."""
+    if not link:
+        await db.update_config_fields({"update_channel_id": 0, "release_posts_enabled": False})
+        return ""
+    try:
+        identifier, _ = parse_request_fsub_input(link or "")
+        verified = await check_channel(client, identifier, need_post=True)
+    except Exception:
+        await db.update_config_fields({"update_channel_id": 0, "release_posts_enabled": False})
+        return "\n⚠️ The New Releases link from the backup could not be checked. Set it again in Channels."
+    if verified.chat_id != current_id:
+        await db.update_config_fields(
+            {"update_channel_id": verified.chat_id, "release_posts_enabled": False, "release_preview_destination": 0}
+        )
+        return "\nNew Releases now posts to the restored channel (posts paused until you preview)."
+    return ""
+
+
 @Client.on_callback_query(filters.regex(r"^admin_restore_apply$") & filters.user(ADMIN_ID))
 async def apply_config_restore(client: Client, callback: CallbackQuery):
-    await answer_callback_safely(callback)
+    await answer_callback_safely(callback, "Restoring…")
     pending = await local_state.get_json("admin-restore-confirm", callback.from_user.id)
     await local_state.delete("admin-restore-confirm", callback.from_user.id)
+    sys_back = screen([], back=SYSTEM)
     if not pending:
-        await answer_callback_safely(callback, "Restore preview expired. Upload it again.", show_alert=True)
-        return
-
+        return await _edit(callback, "Restore preview expired. Upload the backup again.", sys_back, parse_mode=None)
+    current_release_id = int((await db.get_config()).get("update_channel_id") or 0)
     try:
         success = await db.restore_config(pending["changes"])
     except ValueError as exc:
-        await answer_callback_safely(callback, f"Restore rejected: {exc}", show_alert=True)
-        return
+        return await _edit(callback, f"Restore rejected: {exc}", sys_back, parse_mode=None)
     if not success:
-        await answer_callback_safely(callback, "No safe settings were restored.", show_alert=True)
-        return
-    await callback.message.edit_text(
-        f"Config restored: {len(pending['changes'])} setting(s) changed.\nProtected fields were not changed.",
-        reply_markup=_BACK_BTN,
+        return await _edit(callback, "No safe settings were restored.", sys_back, parse_mode=None)
+    note = ""
+    if "update_channel" in pending["changes"]:
+        note = await resync_release_channel(client, pending["changes"]["update_channel"], current_release_id)
+    await _edit(
+        callback,
+        f"Config restored: {len(pending['changes'])} setting(s) changed.\nProtected fields were not changed.{note}",
+        sys_back,
+        parse_mode=None,
     )
-    await answer_callback_safely(callback, "Config restored")
 
 
 @Client.on_callback_query(filters.regex(r"^admin_restore_cancel$") & filters.user(ADMIN_ID))
 async def cancel_config_restore(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback)
     await local_state.delete("admin-restore-confirm", callback.from_user.id)
-    await callback.message.edit_text("Config restore cancelled.", reply_markup=_BACK_BTN)
-    await answer_callback_safely(callback)
+    await nav(callback, "Config restore cancelled.", screen([], back=SYSTEM), parse_mode=None)
 
 
 # ── CLOSE PANEL ───────────────────────────────────────────────────────────────
@@ -1681,5 +1634,8 @@ async def cancel_config_restore(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^close_data$") & filters.user(ADMIN_ID))
 async def close_callback(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback)
-    await callback.message.delete()
-    await answer_callback_safely(callback)
+    await _leave_prompt(client, callback.from_user.id)
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass

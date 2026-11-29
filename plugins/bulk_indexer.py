@@ -378,8 +378,17 @@ async def run_indexer_worker(client: Client):
 
 
 # --- UI HANDLERS & COMMANDS ---
+CHANNEL_PROMPT_STATES = ("ad_ch:", "ad_gate:")
+
+
 @Client.on_message(filters.private & filters.forwarded & filters.user(ADMIN_ID))
 async def forward_indexer(client: Client, message: Message):
+    # While an admin "add channel / add gate" prompt is open, a forward picks
+    # that channel (plugins/admin.py); it must not also start a bulk index.
+    from plugins.state import get_state
+
+    if str(await get_state(message.from_user.id) or "").startswith(CHANNEL_PROMPT_STATES):
+        return
     chat_id = None
     last_msg_id = None
     

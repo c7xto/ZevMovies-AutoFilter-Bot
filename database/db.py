@@ -558,21 +558,34 @@ class Database(
         )
 
     async def migrate_access_gates(self):
-        """Idempotently add the canonical schema while retaining old fields."""
+        """One-time move to ``access_gates`` as the only gate store.
+
+        Legacy fields are retained but no longer read or synced afterwards.
+        A version-1 list was kept equal to the legacy fields on every edit,
+        so it is adopted as-is and live gates keep their keys and links.
+        """
         if self.config_col is None:
             return 0
         config = await self.config_col.find_one({"_id": "bot_config"}) or {}
-        if int(config.get("access_gates_schema_version", 0) or 0) >= 1:
-            return 0
-        from plugins.access_gates import ACCESS_GATES_SCHEMA_VERSION, legacy_access_gates
+        from plugins.access_gates import (
+            CANONICAL_SCHEMA_VERSION,
+            is_canonical,
+            legacy_access_gates,
+        )
 
-        gates = legacy_access_gates(config)
+        if is_canonical(config):
+            return 0
+        current = config.get("access_gates")
+        if int(config.get("access_gates_schema_version", 0) or 0) >= 1 and isinstance(current, list):
+            gates = current
+        else:
+            gates = legacy_access_gates(config)
         await self.config_col.update_one(
             {"_id": "bot_config"},
             {
                 "$set": {
                     "access_gates": gates,
-                    "access_gates_schema_version": ACCESS_GATES_SCHEMA_VERSION,
+                    "access_gates_schema_version": CANONICAL_SCHEMA_VERSION,
                     "access_gates_migrated_at": datetime.now(timezone.utc),
                 }
             },
@@ -1316,13 +1329,36 @@ class Database(
         _config_cache_ts = time.time()
         return True
 
-    async def _sync_access_gates_from_legacy(self):
-        """Keep legacy admin actions reflected in the canonical gate list."""
+    async def _sync_access_gates_from_legacy(self, channel_id=None, link=None):
+        """Keep legacy writes reflected in the canonical gate list.
+
+        After the one-time migration (schema 2) ``access_gates`` is the only
+        store: only a freshly generated join link is copied onto the gate.
+        """
         if self.config_col is None:
             return
-        from plugins.access_gates import ACCESS_GATES_SCHEMA_VERSION, legacy_access_gates
+        from plugins.access_gates import (
+            ACCESS_GATES_SCHEMA_VERSION,
+            is_canonical,
+            legacy_access_gates,
+        )
 
+        global _config_cache, _config_cache_ts
         config = await self.config_col.find_one({"_id": "bot_config"}) or {}
+        if is_canonical(config):
+            if channel_id is not None and link:
+                gates = [
+                    {**gate, "link": str(link)}
+                    if isinstance(gate, dict) and str(gate.get("id")) == str(channel_id)
+                    else gate
+                    for gate in config.get("access_gates") or []
+                ]
+                await self.config_col.update_one(
+                    {"_id": "bot_config"}, {"$set": {"access_gates": gates}}
+                )
+            _config_cache = None
+            _config_cache_ts = 0.0
+            return
         await self.config_col.update_one(
             {"_id": "bot_config"},
             {
@@ -1334,7 +1370,6 @@ class Database(
             },
             upsert=True,
         )
-        global _config_cache, _config_cache_ts
         _config_cache = None
         _config_cache_ts = 0.0
 
@@ -1358,7 +1393,28 @@ class Database(
         await self.config_col.update_one({"_id": "bot_config"}, {"$set": safe_data}, upsert=True)
         _config_cache = None
         _config_cache_ts = 0.0
+        if "req_fsub_interval_hours" in safe_data:
+            await self._resync_restored_gate_interval(safe_data["req_fsub_interval_hours"])
         return True
+
+    async def _resync_restored_gate_interval(self, hours: int):
+        """A restored timed interval must reach the gates users are checked by."""
+        global _config_cache, _config_cache_ts
+        from plugins.access_gates import is_canonical
+
+        config = await self.config_col.find_one({"_id": "bot_config"}) or {}
+        if not is_canonical(config):
+            await self._sync_access_gates_from_legacy()
+            return
+        gates = [
+            {**gate, "interval_seconds": int(hours) * 3600}
+            if isinstance(gate, dict) and gate.get("mode") == "timed"
+            else gate
+            for gate in config.get("access_gates") or []
+        ]
+        await self.config_col.update_one({"_id": "bot_config"}, {"$set": {"access_gates": gates}})
+        _config_cache = None
+        _config_cache_ts = 0.0
 
     async def add_fsub_channel(self, channel_id, link=None):
         if self.config_col is None:
@@ -1395,7 +1451,7 @@ class Database(
         global _config_cache, _config_cache_ts
         _config_cache = None
         _config_cache_ts = 0.0
-        await self._sync_access_gates_from_legacy()
+        await self._sync_access_gates_from_legacy(channel_id, link)
 
     async def remove_fsub_channel(self, channel_id):
         if self.config_col is None:
@@ -1492,7 +1548,7 @@ class Database(
         global _config_cache, _config_cache_ts
         _config_cache = None
         _config_cache_ts = 0.0
-        await self._sync_access_gates_from_legacy()
+        await self._sync_access_gates_from_legacy(channel_id, link)
 
     async def set_two_stage_channel(self, slot: int, channel_id, link=None) -> bool:
         """slot is 1 or 2 — a fixed 2-slot list (unlike fsub_channels/
@@ -1551,7 +1607,7 @@ class Database(
         global _config_cache, _config_cache_ts
         _config_cache = None
         _config_cache_ts = 0.0
-        await self._sync_access_gates_from_legacy()
+        await self._sync_access_gates_from_legacy(channel_id, link)
 
     async def iter_matching_requests(self, file_name, page_size=25, max_matches=MAX_REQUEST_MATCHES_PER_JOB):
         if self.main_db is None:

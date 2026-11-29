@@ -9,6 +9,7 @@ from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton
 
 from database.db import db
+from plugins.admin_ui import LIBRARY, back_btn
 from plugins.callbacks import answer_callback_safely
 from plugins.live_library import (
     store,
@@ -57,12 +58,12 @@ async def show_live_status(client, callback):
         if source.get("error"):
             lines.append("Needs attention: " + escape(source["error"]))
     if not status["sources"]:
-        lines.append("\nAdd the Transfer Bot destination in Source Channels.")
+        lines.append("\nAdd the Transfer Bot destination in Channels › Sources.")
     rows = [
         [button("Refresh", "live_status"), button("Check access", "live_check")],
         [button("Pause posts" if config.get("release_posts_enabled") else "Enable posts", "live_toggle")],
         [button("Previews & review", "live_review")],
-        [button("Source Channels", "db_chan_menu"), button("New Releases", "releases_channel_menu")],
+        [back_btn(LIBRARY)],
     ]
     try:
         await callback.message.edit_text("\n".join(lines), reply_markup=Markup(rows), parse_mode=ParseMode.HTML)
@@ -83,7 +84,7 @@ async def live_controls(client, callback):
         try:
             ids = source_ids(config)
             if not ids:
-                raise ValueError("Register the Transfer Bot destination in Source Channels first")
+                raise ValueError("Register the Transfer Bot destination in Channels › Sources first")
             for source in ids:
                 try:
                     await validate_source(client, source)
@@ -118,7 +119,7 @@ async def live_controls(client, callback):
             await callback.message.edit_text(
                 "<b>Setup needs attention</b>\n\n" + escape(message),
                 parse_mode=ParseMode.HTML,
-                reply_markup=Markup([[button("Back", "live_status")]]),
+                reply_markup=Markup([[back_btn("live_status", "Automatic Library")]]),
             )
             return
     if action == "live_review":
@@ -157,7 +158,7 @@ async def live_controls(client, callback):
                 "<code>/release_retry release_id</code>",
             ]
         )
-        rows.append([button("Back", "live_status")])
+        rows.append([back_btn("live_status", "Automatic Library")])
         await callback.message.edit_text(
             "\n".join(lines), reply_markup=Markup(rows), parse_mode=ParseMode.HTML
         )

@@ -74,7 +74,12 @@ async def readiness_message_gate(client: Client, message: Message):
 # Callbacks whose handler answers by itself. grppage# does, so its "Session
 # expired" alerts can still show; the others answer with a toast as their
 # first awaitable, before any database or Telegram I/O.
-SELF_ANSWERING_CALLBACKS = ("grppage#", "page#", "rf#", "sendfile#", "sendall#", "vgate_check#")
+SELF_ANSWERING_CALLBACKS = (
+    "grppage#", "page#", "rf#", "sendfile#", "sendall#", "vgate_check#",
+    # Admin panel: every handler answers once, with its own toast; an
+    # unanswered tap is caught by plugins/admin.py unanswered_admin_tap.
+    "ad:", "admin_", "fm_", "gm_",
+)
 
 
 @Client.on_callback_query(group=-10_000)
