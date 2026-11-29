@@ -12,6 +12,7 @@ from pyrogram.errors import FloodWait, BadRequest, Forbidden, MessageNotModified
 from pyrogram.types import InlineKeyboardButton
 
 from database.db import db
+from database.duplicate_spool import telegram_file_identity
 from database.releases import ReleaseStore, digest
 from plugins.mobile_ui import MobileInlineKeyboardMarkup
 from plugins import ui_text
@@ -96,7 +97,11 @@ async def find_indexed_file(media):
     query = {"file_id": media["file_id"]}
     if media.get("file_unique_id"):
         query = {"$or": [query, {"file_unique_id": media["file_unique_id"]}]}
-    registry = await db.registry_col.find_one(query)
+    # The same document forwarded from another channel has a different file_id;
+    # save_file() reports it as a Duplicate through telegram_identity.
+    identity = telegram_file_identity(media["file_id"])
+    registry_query = {"$or": [query, {"telegram_identity": identity}]} if identity else query
+    registry = await db.registry_col.find_one(registry_query)
     if registry and registry.get("movie_id") and registry.get("cluster"):
         index = int(registry["cluster"]) - 1
         if 0 <= index < len(db.file_cols):

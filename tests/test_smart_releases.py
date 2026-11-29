@@ -482,3 +482,17 @@ async def test_tmdb_season_poster_and_unknown_episode_rejected(monkeypatch):
     assert session.calls[0][0].endswith("/search/tv")
     assert "year" not in session.calls[0][1]["params"]
     assert session.calls[-1][0].endswith("/tv/10/season/2")
+
+
+def test_find_indexed_file_matches_forwarded_copy_by_telegram_identity(monkeypatch):
+    """A forwarded copy has a new file_id; the registry holds the original under telegram_identity."""
+    movie_id = ObjectId()
+    registry = AsyncMock(find_one=AsyncMock(return_value={"movie_id": str(movie_id), "cluster": 1}))
+    shard = AsyncMock(find_one=AsyncMock(return_value={"_id": movie_id}))
+    monkeypatch.setattr(live.db, "registry_col", registry, raising=False)
+    monkeypatch.setattr(live.db, "file_cols", [shard], raising=False)
+    monkeypatch.setattr(live, "telegram_file_identity", lambda file_id: "telegram-document:42")
+    document, index = asyncio.run(live.find_indexed_file({"file_id": "new-copy", "file_unique_id": "u1"}))
+    assert (document["_id"], index) == (movie_id, 0)
+    query = registry.find_one.call_args.args[0]
+    assert {"telegram_identity": "telegram-document:42"} in query["$or"]
