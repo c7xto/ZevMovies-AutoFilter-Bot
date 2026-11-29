@@ -359,12 +359,14 @@ def file_caption(file_name, audio=None) -> str:
 
 
 def delete_warning(minutes) -> str:
-    """Bilingual warning that the delivered file will be removed."""
-    return (
-        f"⚠️ <b>{bold('Important')}</b>\n"
-        f"ഈ ഫയൽ {minutes} മിനിറ്റിനുള്ളിൽ ഡിലീറ്റ് ആകും. സൂക്ഷിക്കാൻ Saved Messages-ലേക്ക് ഫോർവേഡ് ചെയ്യുക.\n"
-        f"This file will be deleted in <b>{minutes} minutes</b>. "
-        "Forward it to your Saved Messages to keep it."
+    """Bilingual auto-delete warning in the start message's box style."""
+    return "\n".join(
+        [
+            f"╭───⭓ ⏳ <b>{bold('AUTO-DELETE')}</b>",
+            f"│ {sans('Gone in')} <b>{bold(f'{minutes} min')}</b>",
+            f"│ {minutes} മിനിറ്റിൽ ഡിലീറ്റ് ആകും",
+            f"╰───⭓ 📌 {sans('Save it: forward to Saved Messages')}",
+        ]
     )
 
 
