@@ -1,6 +1,7 @@
 """Movie Hub mini app server.
 
-Every ``/api`` route requires Telegram WebApp ``initData``; the static page
+Every ``/api`` route requires Telegram WebApp ``initData`` except
+``/api/diag`` (a small client beacon that is only logged); the static page
 loads without it. Movie databases are only read; the only write is one job
 document per "send" in the operations DB collection ``webapp_send_jobs``.
 
@@ -80,9 +81,17 @@ STORE_CONCURRENCY = 8           # multi-shard store fetches running at once
 TITLE_KEY_MAX_WORDS = 30
 RECENT_TIMEOUT = 4.0            # per-shard newest-files read once the shards are open
 WARMUP_TIMEOUT = 12.0           # first reads/pings: opening an Atlas M0 connection is slow
+DIAG_MAX_BYTES = 512
+DIAG_PER_IP = 6                 # logged beacons per client IP per minute
+DIAG_GLOBAL = 120               # logged beacons per minute in total
+DIAG_REASONS = frozenset({
+    "sdk_missing", "no_initdata", "auth_rejected", "network_error", "server_error", "sdk_fallback",
+})
 
 _OID_RE = re.compile(r"[0-9a-fA-F]{24}")
 _KEY_RE = re.compile(r"([ms]):([^|]{1,256})\|(\d{4})?")
+_USERNAME_RE = re.compile(r"[A-Za-z0-9_]{5,32}")
+_DIAG_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]{1,24}")
 
 
 # ── Telegram initData ────────────────────────────────────────────────────────
@@ -419,7 +428,7 @@ class DbStore:
         if time.time() - fetched_at > CONFIG_TTL:
             try:
                 config = await self.db.config_col.find_one(
-                    {"_id": "bot_config"}, {"auto_delete_time": 1, "webapp_enabled": 1}
+                    {"_id": "bot_config"}, {"auto_delete_time": 1, "webapp_enabled": 1, "bot_username": 1}
                 ) or {}
             except Exception:
                 pass  # keep the last value
@@ -434,6 +443,10 @@ class DbStore:
 
     async def webapp_enabled(self):
         return bool((await self._bot_config()).get("webapp_enabled", True))
+
+    async def bot_username(self):
+        """The bot's @username, stored in bot_config by plugins/webapp_jobs.py."""
+        return str((await self._bot_config()).get("bot_username") or "")
 
 
 def _slim(doc):
@@ -466,7 +479,7 @@ def _bad(error="bad_request", status=400):
 
 @web.middleware
 async def api_guard(request, handler):
-    if not request.path.startswith("/api"):
+    if not request.path.startswith("/api") or request.path == "/api/diag":
         return await handler(request)
     user = verify_init_data(
         request.headers.get("X-Telegram-Init-Data", ""), request.app[TOKEN_KEY]
@@ -817,8 +830,71 @@ async def send(request):
     })
 
 
-async def index(_request):
-    return web.FileResponse(STATIC_DIR / "index.html")
+def _client_ip(request):
+    """Visitor IP: cloudflared connects from loopback and forwards it in CF-Connecting-IP."""
+    remote = request.remote or ""
+    if remote in ("127.0.0.1", "::1"):
+        remote = request.headers.get("CF-Connecting-IP", "") or remote
+    return remote[:64]
+
+
+def _diag_token(value, pattern=_DIAG_TOKEN_RE):
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+
+async def diag(request):
+    """Unauthenticated beacon: why the page could not reach the API.
+
+    Only whitelisted, non-personal fields are logged (no IP, no initData);
+    nothing is stored. Rate-limited per IP and in total; over the limit the
+    beacon is dropped silently.
+    """
+    if request.content_length is not None and request.content_length > DIAG_MAX_BYTES:
+        return _bad("too_large", 413)
+    raw = await request.content.read(DIAG_MAX_BYTES + 1)
+    if len(raw) > DIAG_MAX_BYTES:
+        return _bad("too_large", 413)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return _bad()
+    if not isinstance(body, dict) or body.get("reason") not in DIAG_REASONS:
+        return _bad()
+    limiter = request.app[LIMITER_KEY]
+    if limiter.hit(f"ip:{_client_ip(request)}", "diag", DIAG_PER_IP) or limiter.hit("*", "diag", DIAG_GLOBAL):
+        return web.Response(status=204)
+    status = body.get("status")
+    if not (isinstance(status, int) and not isinstance(status, bool) and 100 <= status <= 599):
+        status = None
+    flag = lambda key: body.get(key) if isinstance(body.get(key), bool) else None  # noqa: E731
+    logger.info(
+        "webapp_diag reason=%s status=%s sdk_loaded=%s has_initdata=%s platform=%s version=%s",
+        body["reason"], status, flag("sdk_loaded"), flag("has_initdata"),
+        _diag_token(body.get("platform")), _diag_token(body.get("version")),
+    )
+    return web.Response(status=204)
+
+
+async def index(request):
+    """index.html with the bot's username for the "open the bot" link (when known)."""
+    html = await asyncio.to_thread((STATIC_DIR / "index.html").read_text, encoding="utf-8")
+    username = ""
+    get_username = getattr(request.app[STORE_KEY], "bot_username", None)
+    if get_username is not None:
+        try:
+            username = await get_username() or ""
+        except Exception as error:
+            logger.warning("Bot username unavailable (%s)", type(error).__name__)
+    if _USERNAME_RE.fullmatch(username):
+        html = html.replace("<body>", f'<body data-bot="{username}">', 1)
+    return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+async def _revalidate_static(request, response):
+    """Static files: revalidate on every load (cheap 304s) so a fix to app.js
+    reaches Telegram's webview at once instead of after heuristic caching."""
+    if not request.path.startswith("/api") and "Cache-Control" not in response.headers:
+        response.headers["Cache-Control"] = "no-cache"
 
 
 def create_app(bot_token, store, *, limiter=None, warm_up=False):
@@ -833,6 +909,8 @@ def create_app(bot_token, store, *, limiter=None, warm_up=False):
     app[HOME_KEY] = {"lock": asyncio.Lock(), "expires": 0.0, "value": None}
     app[INFLIGHT_KEY] = {}
     app[SLOTS_KEY] = asyncio.Semaphore(STORE_CONCURRENCY)
+    app.on_response_prepare.append(_revalidate_static)
+    app.router.add_post("/api/diag", diag)
     app.router.add_post("/api/search", search)
     app.router.add_post("/api/home", home)
     app.router.add_post("/api/title", title)

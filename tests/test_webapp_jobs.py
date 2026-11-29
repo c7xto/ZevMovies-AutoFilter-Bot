@@ -364,5 +364,48 @@ def test_start_button_only_in_private_with_url():
     _, with_app = _build_start_ui({}, "M", 10, "Bot", "https://t.me/u", "https://t.me/g", webapp_url=url)
     rows = with_app.inline_keyboard
     assert [len(r) for r in rows] == [2, 2, 1, 1]
-    assert rows[2][0].text == "🎬 Browse movies" and rows[2][0].web_app.url == url
+    # A callback, never a web_app button: the start message must not keep a URL
+    # that dies when the quick tunnel restarts.
+    assert rows[2][0].text == "🎬 Browse movies" and rows[2][0].callback_data == "webapp_open"
+    assert not any(getattr(b, "web_app", None) for row in rows for b in row)
     assert "startgroup" in rows[3][0].url
+
+
+async def test_browse_movies_answers_with_the_current_url(monkeypatch):
+    from plugins import start
+
+    config = {"webapp_url": "https://b.trycloudflare.com"}
+    # A fresh read of bot_config, not the cached config (it can lag the tunnel URL).
+    col = SimpleNamespace(find_one=AsyncMock(side_effect=lambda *a, **k: dict(config)))
+    monkeypatch.setattr(webapp_jobs, "db", SimpleNamespace(config_col=col))
+    sent = AsyncMock()
+    monkeypatch.setattr(start, "send_message_resilient", sent)
+    monkeypatch.setattr(start, "answer_callback_safely", AsyncMock())
+    callback = SimpleNamespace(message=SimpleNamespace(chat=SimpleNamespace(id=USER, type=ChatType.PRIVATE)))
+
+    await start.webapp_open_callback(SimpleNamespace(), callback)
+    _, chat_id, text = sent.await_args.args
+    button = sent.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert chat_id == USER and "🎬 Movies button" in text
+    assert button.web_app.url == "https://b.trycloudflare.com"
+
+    config["webapp_url"] = ""  # tunnel down
+    await start.webapp_open_callback(SimpleNamespace(), callback)
+    assert "offline" in sent.await_args.args[2] and sent.await_args.kwargs["reply_markup"] is None
+
+
+async def test_bot_username_is_stored_only_when_it_changes(monkeypatch):
+    config = {"_id": "bot_config"}
+    col = SimpleNamespace(
+        find_one=AsyncMock(side_effect=lambda *a, **k: dict(config)),
+        update_one=AsyncMock(side_effect=lambda q, u: config.update(u["$set"])),
+    )
+    monkeypatch.setattr(webapp_jobs, "db", SimpleNamespace(config_col=col))
+    client = SimpleNamespace(me=SimpleNamespace(username="MovieHubBot"))
+    assert await webapp_jobs.remember_bot_username(client) is True
+    assert config["bot_username"] == "MovieHubBot" and col.update_one.await_count == 1
+    assert await webapp_jobs.remember_bot_username(client) is True
+    assert col.update_one.await_count == 1  # unchanged: no write
+    assert await webapp_jobs.remember_bot_username(SimpleNamespace(me=None)) is False
+    assert await webapp_jobs.remember_bot_username(SimpleNamespace(me=SimpleNamespace(username="a b"))) is False
+    assert col.update_one.await_count == 1

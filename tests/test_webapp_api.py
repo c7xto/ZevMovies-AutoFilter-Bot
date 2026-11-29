@@ -691,3 +691,141 @@ async def test_tunnel_saves_url_then_clears_it_on_exit(monkeypatch, caplog, writ
     else:
         assert writes == ["https://lucky-cat.trycloudflare.com"]  # never saved: nothing to clear
         assert "webapp_url not saved" in caplog.text
+
+
+# ── Diagnostics beacon, gate link, caching ───────────────────────────────────
+async def test_diag_beacon_needs_no_auth_and_logs_only_whitelisted_fields(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="webapp")
+    store = FakeStore()
+    client = await _client(store)
+    try:
+        body = {"reason": "sdk_missing", "sdk_loaded": False, "has_initdata": True, "platform": "android",
+                "version": "8.0", "status": None, "user": "secret-name", "initData": "query_id=x"}
+        resp = await client.post("/api/diag", data=json.dumps(body), headers={"Content-Type": "text/plain"})
+        assert resp.status == 204
+        line = next(r.getMessage() for r in caplog.records if "webapp_diag" in r.getMessage())
+        assert line == ("webapp_diag reason=sdk_missing status=None sdk_loaded=False has_initdata=True "
+                        "platform=android version=8.0")
+        assert "secret" not in caplog.text and "query_id" not in caplog.text
+        weird = {"reason": "auth_rejected", "status": 401, "platform": "<script>", "version": "x" * 99}
+        assert (await client.post("/api/diag", json=weird)).status == 204
+        assert ("reason=auth_rejected status=401 sdk_loaded=None has_initdata=None platform=None version=None"
+                in caplog.text)
+        assert store.queries == [] and store.jobs == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("payload,status", [
+    (b'{"reason": "hello"}', 400),
+    (b"[1, 2]", 400),
+    (b"not json", 400),
+    (json.dumps({"reason": "network_error", "pad": "x" * 600}).encode(), 413),
+])
+async def test_diag_rejects_unknown_reasons_and_large_bodies(payload, status):
+    client = await _client(FakeStore())
+    try:
+        assert (await client.post("/api/diag", data=payload)).status == status
+    finally:
+        await client.close()
+
+
+async def test_diag_is_rate_limited_per_ip_silently(caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger="webapp")
+    client = await _client(FakeStore())
+    try:
+        for _ in range(srv.DIAG_PER_IP + 3):
+            resp = await client.post("/api/diag", json={"reason": "network_error"},
+                                     headers={"CF-Connecting-IP": "203.0.113.7"})
+            assert resp.status == 204
+        await client.post("/api/diag", json={"reason": "network_error"}, headers={"CF-Connecting-IP": "203.0.113.8"})
+        logged = [r for r in caplog.records if "webapp_diag" in r.getMessage()]
+        assert len(logged) == srv.DIAG_PER_IP + 1  # the second IP still gets through
+        assert "203.0.113" not in caplog.text
+    finally:
+        await client.close()
+
+
+async def test_other_api_routes_still_need_auth_next_to_diag():
+    client = await _client(FakeStore())
+    try:
+        assert (await client.post("/api/diagnostics", json={"reason": "sdk_missing"})).status == 401
+        assert (await client.post("/api/diag/x", json={"reason": "sdk_missing"})).status == 401
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("username,injected", [
+    ("MovieHubBot", True), ("", False), ('x"><script>', False), ("abc", False),
+])
+async def test_index_carries_bot_username_for_the_gate_link(username, injected):
+    store = FakeStore()
+
+    async def bot_username():
+        return username
+
+    store.bot_username = bot_username
+    client = await _client(store)
+    try:
+        resp = await client.get("/")
+        html = await resp.text()
+        assert resp.status == 200 and resp.headers["Cache-Control"] == "no-cache"
+        assert ('<body data-bot="MovieHubBot">' in html) is injected
+        assert ("<body>" in html) is not injected
+        assert "<script>" not in html.split("<body", 1)[1].split(">", 1)[0]
+    finally:
+        await client.close()
+
+
+async def test_index_without_username_source_still_loads():
+    store = FakeStore()  # no bot_username method at all
+
+    async def broken():
+        raise RuntimeError("db down")
+
+    client = await _client(store)
+    try:
+        assert "<body>" in await (await client.get("/")).text()
+        store.bot_username = broken
+        assert (await client.get("/")).status == 200
+    finally:
+        await client.close()
+
+
+async def test_static_files_are_revalidated_and_api_is_not_cached():
+    client = await _client(FakeStore())
+    try:
+        for path in ("/app.js", "/app.css", "/app.js?v=2"):
+            resp = await client.get(path)
+            assert resp.status == 200 and resp.headers["Cache-Control"] == "no-cache", path
+        resp = await post(client, "/api/home", {})
+        assert resp.headers["Cache-Control"] == "no-store"
+    finally:
+        await client.close()
+
+
+async def test_db_store_reads_bot_username_from_config():
+    async def find_one(_query, projection):
+        assert projection.get("bot_username") == 1
+        return {"bot_username": "MovieHubBot"}
+
+    class _Db:
+        config_col = type("C", (), {"find_one": staticmethod(find_one)})()
+
+    assert await srv.DbStore(_Db()).bot_username() == "MovieHubBot"
+
+
+def test_page_survives_a_blocked_telegram_sdk():
+    html = (srv.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    sdk = next(line for line in html.splitlines() if "telegram-web-app.js" in line and "<script" in line)
+    assert 'id="tg-sdk"' in sdk and " async" in sdk and "tgSdkFailed" in sdk
+    assert 'src="app.js?v=' in html and 'href="app.css?v=' in html  # old cached copies are not reused
+    assert 'id="gate-link"' in html and "🎬 Movies button" in html
+    js = (srv.STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "hp.get('tgWebAppData')" in js and "'X-Telegram-Init-Data': INIT" in js
+    for reason in ("sdk_missing", "no_initdata", "auth_rejected", "network_error", "sdk_fallback"):
+        assert f"'{reason}'" in js and reason in srv.DIAG_REASONS

@@ -1,10 +1,14 @@
 /* Movie Hub mini app. Vanilla JS, no build step.
    All API text is inserted with textContent / text nodes only (never innerHTML). */
-(() => {
+const movieHub = () => {
   'use strict';
   const tg = window.Telegram && window.Telegram.WebApp;
   const qs = new URLSearchParams(location.search);
-  const IN_TG = !!(tg && tg.initData);
+  // Telegram also puts the launch data in the URL fragment (#tgWebAppData=...):
+  // read it there when telegram-web-app.js did not load (blocked or slow network).
+  const hp = new URLSearchParams(location.hash.slice(1));
+  const INIT = (tg && tg.initData) || hp.get('tgWebAppData') || '';
+  const IN_TG = !!(tg && tg.initData); // the SDK is loaded and usable
   const LOCAL = location.protocol === 'file:' || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
   // Dev mode only on this machine; on any real host the page needs Telegram.
   const DEV = LOCAL && (qs.has('dev') || !IN_TG);
@@ -12,6 +16,7 @@
   const MAX_PICK = 10;
   const $ = (id) => document.getElementById(id);
   const top = $('top');
+  const BOT = document.body.dataset.bot || ''; // set by webapp/server.py when known
 
   /* ---------- tiny DOM helper: strings become text nodes ---------- */
   function h(tag, props, ...kids) {
@@ -49,9 +54,41 @@
   function gate(head, text) {
     if (head) $('gate-h').textContent = head;
     if (text) $('gate-p').textContent = text;
+    const link = $('gate-link');
+    if (/^[A-Za-z0-9_]{5,32}$/.test(BOT)) {
+      link.href = `https://t.me/${BOT}`;
+      link.textContent = `Open @${BOT}`;
+      link.hidden = false;
+    }
     $('gate').hidden = false;
     $('dock').hidden = true;
     try { if (IN_TG) tg.BackButton.hide(); } catch (_) { /* ignore */ }
+  }
+
+  /* ---------- diagnostics: why the page could not reach the API ----------
+     One tiny unauthenticated beacon per reason (max 3 per load), no user data. */
+  const diagSent = new Set();
+  let apiOk = false;
+  function diag(reason, status) {
+    if (DEV || diagSent.has(reason) || diagSent.size >= 3) return;
+    diagSent.add(reason);
+    const body = JSON.stringify({
+      reason, status: status || null, sdk_loaded: !!tg, has_initdata: !!INIT,
+      platform: (tg && tg.platform) || hp.get('tgWebAppPlatform') || 'unknown',
+      version: (tg && tg.version) || hp.get('tgWebAppVersion') || null,
+    });
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon('api/diag', new Blob([body], { type: 'text/plain' }))) return;
+    } catch (_) { /* fall back to fetch */ }
+    fetch('api/diag', { method: 'POST', body, keepalive: true }).catch(() => {});
+  }
+  // telegram-web-app.js's transport, for when it did not load
+  function postEvent(type, data) {
+    try {
+      const msg = JSON.stringify(data || {});
+      if (window.TelegramWebviewProxy) window.TelegramWebviewProxy.postEvent(type, msg);
+      else if (window.parent !== window) window.parent.postMessage(JSON.stringify({ eventType: type, eventData: data || {} }), '*');
+    } catch (_) { /* not inside Telegram */ }
   }
 
   /* ---------- API ---------- */
@@ -64,17 +101,25 @@
     try {
       r = await fetch(path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': (tg && tg.initData) || '' },
+        headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': INIT },
         body: JSON.stringify(body || {}),
         signal,
       });
     } catch (e) {
-      if (e.name !== 'AbortError') toast(navigator.onLine === false ? "You're offline" : 'Network error');
+      if (e.name !== 'AbortError') {
+        toast(navigator.onLine === false ? "You're offline" : 'Network error');
+        if (!apiOk) diag('network_error');
+      }
       throw e;
     }
     let data = null;
     try { data = await r.json(); } catch (_) { /* empty body */ }
-    if (r.status === 401) gate();
+    if (r.ok) apiOk = true;
+    else if (r.status >= 500 && !apiOk && !disabled(r.status, data)) diag('server_error', r.status);
+    if (r.status === 401) {
+      diag('auth_rejected', 401);
+      gate("Couldn't sign you in", "Close Movie Hub and open it again from the bot's 🎬 Movies button.");
+    }
     else if (r.status === 403) gate('Not available', "This account can't use Movie Hub right now.");
     else if (disabled(r.status, data)) gate('Temporarily unavailable', 'Movie Hub is taking a short break. Please try again later.');
     else if (r.status === 429) {
@@ -539,10 +584,28 @@
       tg.BackButton.onClick(() => history.back());
       tg.onEvent('themeChanged', applyTheme);
     } catch (_) { /* not inside Telegram */ }
+  } else if (INIT) {
+    postEvent('web_app_ready');
+    postEvent('web_app_expand');
   }
   applyTheme();
   history.replaceState({ v: 'home' }, '');
   show('home');
-  if (!DEV && !IN_TG) { gate(); return; }
+  if (!DEV && !INIT) { diag(tg ? 'no_initdata' : 'sdk_missing'); gate(); return; }
+  if (!DEV && !tg) diag('sdk_fallback');
   loadHome();
+};
+
+/* Start once telegram-web-app.js has run or failed, or after SDK_WAIT_MS: a
+   blocked telegram.org must not leave a blank page (index.html loads it async). */
+(() => {
+  const SDK_WAIT_MS = 4000;
+  let started = false;
+  const go = () => { if (!started) { started = true; movieHub(); } };
+  if ((window.Telegram && window.Telegram.WebApp) || window.tgSdkFailed) { go(); return; }
+  const sdk = document.getElementById('tg-sdk');
+  if (!sdk) { go(); return; }
+  sdk.addEventListener('load', go);
+  sdk.addEventListener('error', go);
+  setTimeout(go, SDK_WAIT_MS);
 })();

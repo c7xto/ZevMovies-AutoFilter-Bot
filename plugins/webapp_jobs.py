@@ -22,6 +22,8 @@ run_menu_button_sync points the default menu button ("🎬 Movies") at
 bot_config.webapp_url, rechecking every 60 s and calling Telegram only when
 the URL (or webapp_enabled) changes. It resets the button only after it set
 one itself, so a BotFather-configured button survives a start without a URL.
+It also stores the bot's @username in bot_config.bot_username once per start
+(written only when it changed) for the mini app's "open the bot" link.
 """
 
 import asyncio
@@ -335,7 +337,7 @@ async def run_webapp_worker(client) -> None:
 _UNSET = object()
 
 
-async def _read_webapp_config() -> dict:
+async def read_webapp_config() -> dict:
     """Fresh read (the shared config cache can lag up to its TTL)."""
     col = getattr(db, "config_col", None)
     if col is None:
@@ -345,7 +347,7 @@ async def _read_webapp_config() -> dict:
 
 async def sync_menu_button(client, last=_UNSET):
     """Set the default menu button when the URL changed; return the URL now set."""
-    url = webapp_url(await _read_webapp_config())
+    url = webapp_url(await read_webapp_config())
     if url == last:
         return last
     if url is None and last is _UNSET:
@@ -359,9 +361,32 @@ async def sync_menu_button(client, last=_UNSET):
     return url
 
 
+_USERNAME_RE = re.compile(r"[A-Za-z0-9_]{5,32}")
+
+
+async def remember_bot_username(client) -> bool:
+    """Store the bot's @username in bot_config (only when it changed); True once known."""
+    username = str(getattr(getattr(client, "me", None), "username", None) or "")
+    col = getattr(db, "config_col", None)
+    if col is None or not _USERNAME_RE.fullmatch(username):
+        return False
+    current = await col.find_one({"_id": "bot_config"}, {"bot_username": 1}) or {}
+    if current.get("bot_username") != username:
+        await col.update_one({"_id": "bot_config"}, {"$set": {"bot_username": username}})
+    return True
+
+
 async def run_menu_button_sync(client) -> None:
     last = _UNSET
+    named = False
     while True:
+        if not named:
+            try:
+                named = await remember_bot_username(client)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("webapp_bot_username_failed error_type=%s", type(exc).__name__)
         try:
             last = await sync_menu_button(client, last)
         except asyncio.CancelledError:

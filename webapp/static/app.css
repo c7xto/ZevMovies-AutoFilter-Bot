@@ -262,6 +262,7 @@ h2 { margin: 0; font-size: 17px; }
 .gate .marquee.big .mq-text { font-size: 22px; }
 .gate h2 { font-size: 20px; }
 .gate p { max-width: 300px; margin: 0; }
+.gate a.btn { display: inline-flex; align-items: center; color: inherit; text-decoration: none; }
 .toast {
   position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); z-index: 60;
   transform: translate(-50%, 20px); opacity: 0; pointer-events: none;

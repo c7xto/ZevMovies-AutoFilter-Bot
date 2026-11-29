@@ -19,7 +19,7 @@ from utils import (
 from pyrogram import Client, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, Message, WebAppInfo
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
-from plugins.webapp_jobs import webapp_url
+from plugins.webapp_jobs import MENU_BUTTON_TEXT, read_webapp_config, webapp_url
 from pyrogram.enums import ParseMode, ChatAction, ChatType
 from database.db import db
 from plugins import ui_text
@@ -36,6 +36,13 @@ ICON_SUCCESS = "✅"
 ICON_FAIL = "❌"
 ICON_REQUEST = "📝"
 BTN_BROWSE_MOVIES = "🎬 Browse movies"
+BTN_OPEN_WEBAPP = f"🎬 Open {ui_text.BRAND}"
+WEBAPP_OPEN_CALLBACK = "webapp_open"
+WEBAPP_READY_TEXT = (
+    f"🎬 Tap below to open {ui_text.BRAND}.\n"
+    f"You can also open it any time with the {MENU_BUTTON_TEXT} button next to the message box."
+)
+WEBAPP_OFFLINE_TEXT = f"{ui_text.BRAND} is offline right now. Please try again later."
 
 
 def _private_webapp_url(config, chat):
@@ -117,8 +124,10 @@ def _build_start_ui(
 ):
     """Shared welcome UI builder — used by /start and start_home callback.
 
-    ``webapp_url`` (private chats only: Telegram allows web_app inline
-    buttons only there) adds a full-width Browse movies button."""
+    ``webapp_url`` (private chats only) adds a full-width Browse movies
+    button. It is a callback, not a web_app button: a web_app button keeps the
+    URL it was sent with, and the quick-tunnel URL changes on every restart.
+    The callback answers with a web_app button carrying the URL in use now."""
     strings = LANG_STRINGS.get(lang, LANG_STRINGS["en"])
     safe_name = _html(first_name or mention)
     # An admin-customized welcome_text is a single free-text field with no
@@ -167,7 +176,7 @@ def _build_start_ui(
     if discovery_row:
         buttons.append(discovery_row)
     if webapp_url:
-        buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, web_app=WebAppInfo(url=webapp_url))])
+        buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, callback_data=WEBAPP_OPEN_CALLBACK)])
     buttons.append(
         [
             InlineKeyboardButton(
@@ -556,6 +565,25 @@ async def start_home_callback(client: Client, callback: CallbackQuery):
     except Exception:
         pass
     await answer_callback_safely(callback)
+
+
+def _webapp_open_reply(config, chat):
+    """Text and markup answering Browse movies: a fresh web_app button, or offline."""
+    url = _private_webapp_url(config, chat)
+    if not url:
+        return WEBAPP_OFFLINE_TEXT, None
+    button = InlineKeyboardButton(BTN_OPEN_WEBAPP, web_app=WebAppInfo(url=url))
+    return WEBAPP_READY_TEXT, InlineKeyboardMarkup([[button]])
+
+
+@Client.on_callback_query(filters.regex(rf"^{WEBAPP_OPEN_CALLBACK}$"))
+async def webapp_open_callback(client: Client, callback: CallbackQuery):
+    # The readiness gate has usually answered already, so reply with a message.
+    await answer_callback_safely(callback)
+    text, markup = _webapp_open_reply(await read_webapp_config(), callback.message.chat)
+    await send_message_resilient(
+        client, callback.message.chat.id, text, reply_markup=markup, route="webapp_open"
+    )
 
 
 @Client.on_callback_query(filters.regex(r"^toggle_lang#"))

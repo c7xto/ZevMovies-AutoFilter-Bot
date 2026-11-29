@@ -8,9 +8,11 @@
 <meta name="theme-color" content="#0E141C">
 <title>Movie Hub</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="app.css">
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<script src="app.js" defer></script>
+<link rel="stylesheet" href="app.css?v=2">
+<!-- async: a slow or blocked telegram.org must not block the page; app.js waits
+     for it briefly and otherwise reads the launch data from the URL itself. -->
+<script id="tg-sdk" src="https://telegram.org/js/telegram-web-app.js" async onerror="window.tgSdkFailed=true"></script>
+<script src="app.js?v=2" defer></script>
 </head>
 <body>
 <header id="top">
@@ -64,7 +66,8 @@
     <span class="bulbs"></span><span class="mq-text">MOVIE <b>HUB</b></span><span class="bulbs"></span>
   </div>
   <h2 id="gate-h">Open from the bot</h2>
-  <p id="gate-p" class="muted">Movie Hub works only inside Telegram. Open it from the bot with the 🎬 Movies button.</p>
+  <p id="gate-p" class="muted">Open Movie Hub from the bot's 🎬 Movies button.</p>
+  <a id="gate-link" class="btn" hidden>Open the bot</a>
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
