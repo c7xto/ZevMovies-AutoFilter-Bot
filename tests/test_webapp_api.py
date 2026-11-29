@@ -543,7 +543,7 @@ async def test_title_movie_files_largest_first_with_info(monkeypatch):
         assert data["info"] == {"title": "K.G.F: Chapter 2", "year": 2022, "kind": "movie", "rating": 8.2,
                                 "genres": ["Action"], "overview": "Rocky rises.",
                                 "poster": "https://image.tmdb.org/t/p/w500/k.jpg", "runtime": 168}
-        assert store.queries == ["kgf chapter 2 2022"]
+        assert store.queries == ["kgf chapter 2 2022", "kgf chapter 2"]
     finally:
         await client.close()
 
