@@ -16,3 +16,5 @@ runtime/
 logs/
 *.log
 .secret_scan_denylist
+
+.claude/
