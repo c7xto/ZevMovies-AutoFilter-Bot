@@ -5,6 +5,7 @@ from html import escape
 
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
+from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton
 
 from database.db import db
@@ -63,7 +64,10 @@ async def show_live_status(client, callback):
         [button("Previews & review", "live_review")],
         [button("Source Channels", "db_chan_menu"), button("New Releases", "releases_channel_menu")],
     ]
-    await callback.message.edit_text("\n".join(lines), reply_markup=Markup(rows), parse_mode=ParseMode.HTML)
+    try:
+        await callback.message.edit_text("\n".join(lines), reply_markup=Markup(rows), parse_mode=ParseMode.HTML)
+    except MessageNotModified:
+        pass  # Refresh with nothing new: Telegram refuses an identical edit
 
 
 @Client.on_callback_query(filters.regex(r"^live_(status|check|toggle|review)$") & filters.user(ADMIN_ID))
@@ -81,12 +85,28 @@ async def live_controls(client, callback):
             if not ids:
                 raise ValueError("Register the Transfer Bot destination in Source Channels first")
             for source in ids:
-                await validate_source(client, source)
+                try:
+                    await validate_source(client, source)
+                except ValueError as error:
+                    raise ValueError(f"Source channel {source}: {error}") from error
+                except Exception as error:
+                    raise ValueError(
+                        f"Source channel {source}: {type(error).__name__} "
+                        "(add the bot to this channel as admin, or remove it from Source Channels)"
+                    ) from error
                 await store().watch(source)
             destination = int(config.get("update_channel_id") or 0)
             if not destination:
                 raise ValueError("Configure New Releases first")
-            await validate_destination(client, destination)
+            try:
+                await validate_destination(client, destination)
+            except ValueError as error:
+                raise ValueError(f"New Releases channel {destination}: {error}") from error
+            except Exception as error:
+                raise ValueError(
+                    f"New Releases channel {destination}: {type(error).__name__} "
+                    "(add the bot as admin with Post Messages)"
+                ) from error
             if enabling:
                 if not tmdb_configured():
                     raise ValueError("Configure TMDB_API_KEY or TMDB_BEARER_TOKEN before enabling posters")

@@ -1,4 +1,5 @@
 import os
+import hashlib
 import logging
 import time
 from dotenv import load_dotenv
@@ -697,6 +698,11 @@ async def fm_by_language(client: Client, callback: CallbackQuery):
 # ── TOP MISSING FILES ─────────────────────────────────────────────────────────
 
 
+def _missed_key(query_id) -> str:
+    """16-hex digest of a missed-search id, safe inside 64-byte callback data."""
+    return hashlib.sha1(str(query_id).encode("utf-8")).hexdigest()[:16]
+
+
 @Client.on_callback_query(filters.regex(r"^fm_missing$") & filters.user(ADMIN_ID))
 async def fm_missing_files(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback)
@@ -719,7 +725,8 @@ async def fm_missing_files(client: Client, callback: CallbackQuery):
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        f"✅ Mark Fulfilled — {title[:20]}", callback_data=f"fm_clear_missed#{entry['_id']}"
+                        f"✅ Mark Fulfilled — {title[:20]}",
+                        callback_data=f"fm_clear_missed#{_missed_key(entry['_id'])}",
                     )
                 ]
             )
@@ -743,8 +750,13 @@ async def fm_missing_files(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^fm_clear_missed#") & filters.user(ADMIN_ID))
 async def fm_clear_missed(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback)
-    query_id = callback.data.split("#")[1]
-    await db.clear_missed_search(query_id)
+    key = callback.data.split("#", 1)[1]
+    # Buttons carry a short digest (Telegram caps callback data at 64 bytes and
+    # a search text can be longer); find the entry it stands for.
+    missed = await db.get_top_missed(limit=50)
+    query_id = next((entry["_id"] for entry in missed if _missed_key(entry["_id"]) == key), None)
+    if query_id is not None:
+        await db.clear_missed_search(query_id)
     await answer_callback_safely(callback, "✅ Removed from missing list.", show_alert=False)
     # Refresh the list
     await fm_missing_files(client, callback)
