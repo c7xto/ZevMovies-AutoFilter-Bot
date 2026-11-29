@@ -1,0 +1,27 @@
+services:
+  bot:
+    image: ${BOT_IMAGE:-moviehub-bot:local}
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 768m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD", "python", "tools/container_healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3
+    environment:
+      SESSION_WORKDIR: /app/runtime
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/runtime:size=32m,mode=0700
