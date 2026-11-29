@@ -321,6 +321,32 @@ class CatalogMixin:
                 )
         return document
 
+    async def mark_file_needs_rebind(self, file_id) -> bool:
+        """Hide a row whose file_id Telegram refused, without deleting it.
+
+        A rebind run (bulk indexer) gives it a working file_id and clears
+        the mark."""
+        marked = 0
+        for col in self.file_cols:
+            try:
+                result = await col.update_many({"file_id": file_id}, {"$set": {"needs_rebind": True}})
+                marked += result.modified_count
+            except Exception as error:
+                logger.warning("needs_rebind mark skipped a cluster: %s", type(error).__name__)
+        return marked > 0
+
+    async def count_file_bots(self, bot_id) -> dict:
+        """Rows whose file_id belongs to ``bot_id`` vs. all rows (readable shards)."""
+        current = total = 0
+        for index in self.readable_shard_indices():
+            col = self.file_cols[index]
+            try:
+                current += await col.count_documents({"file_bot": str(bot_id)})
+                total += await col.estimated_document_count()
+            except Exception as error:
+                logger.warning("file_bot count skipped Cluster %s: %s", index + 1, type(error).__name__)
+        return {"current": current, "other": max(0, total - current), "total": total}
+
     async def delete_file_by_id(self, file_id):
         deleted = 0
         for col in self.file_cols:

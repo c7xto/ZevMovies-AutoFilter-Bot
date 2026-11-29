@@ -13,6 +13,7 @@ from pyrogram.errors import MessageNotModified
 from pyrogram.types import Message, InlineKeyboardButton, CallbackQuery
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from database.db import db, AllClustersFullError, normalize_file_name
+from database.file_bot import current_file_bot
 from utils import ADMIN_ID, html_user_mention, report_internal_error
 
 load_dotenv()
@@ -28,6 +29,39 @@ from plugins.workload import background_turn
 
 logger = logging.getLogger(__name__)
 _active_indexes = {}
+INDEX_MODE = "index"
+# After a bot switch: walk a source channel and give existing rows the
+# current bot's file_ids (stored file_ids only work for the bot that saw them).
+REBIND_MODE = "rebind"
+
+
+def progress_key(chat_id, mode=INDEX_MODE, bot_id=None):
+    """Checkpoint key in settings.index_progress. A rebind keeps its own per
+    bot (``rebind:<bot id>:<chat>``), so a later switch or a rollback starts
+    its rebind from message 1."""
+    if mode == REBIND_MODE:
+        return f"rebind:{bot_id or current_file_bot()}:{chat_id}"
+    return str(chat_id)
+
+
+ACTIVE_TASK_STATES = ("queued", "running")
+
+
+def _mode_label(mode) -> str:
+    return "Rebind" if mode == REBIND_MODE else "Index"
+
+
+async def _other_mode_active(chat_id, mode):
+    """A warning when a job of the other mode is queued/running for this
+    channel (one task per channel: starting would overwrite it), else None."""
+    task = await db.get_index_task_document(chat_id) or {}
+    active_mode = task.get("mode") or INDEX_MODE
+    if task.get("state") in ACTIVE_TASK_STATES and active_mode != mode:
+        return (
+            f"⚠️ **{_mode_label(active_mode)} is {task['state']} for this channel.**\n\n"
+            "Let it finish or tap Safe stop first, then try again."
+        )
+    return None
 
 
 def _spawn_index_log(coroutine, chat_id, label):
@@ -122,13 +156,32 @@ async def run_indexer(
     last_msg_id: int,
     start_id: int,
     lock_token: str,
+    mode: str = INDEX_MODE,
 ):
     current_id = max(1, int(start_id))
     batch_size = 50
-    progress = IndexProgress(current_id, last_msg_id)
+    rebinding = mode == REBIND_MODE
+    bot_id = current_file_bot()
+    if rebinding and not bot_id:
+        await db.release_index_task(chat_id, lock_token, "paused")
+        await status_message.edit_text("❌ **Rebind paused**\n\nBOT_TOKEN has no readable bot id.")
+        return
+    checkpoint_kwargs = {"progress_key": progress_key(chat_id, mode, bot_id)} if rebinding else {}
+    progress = IndexProgress(current_id, last_msg_id, mode=mode)
     _active_indexes[chat_id] = (progress, status_message)
     await _edit_live_status(chat_id, "running")
     next_ui_update = time.monotonic() + 3.0
+
+    def save_with_retry(operation):
+        return retry_with_backoff(
+            operation,
+            attempts=4,
+            base_delay=0.75,
+            max_delay=6.0,
+            jitter=0.5,
+            should_retry=lambda exc: not isinstance(exc, AllClustersFullError),
+            on_retry=note_retry,
+        )
 
     def note_retry(exc, attempt, delay):
         progress.retries += 1
@@ -217,21 +270,23 @@ async def run_indexer(
                 )
                 return
 
-            new_saves = dups = 0
+            new_saves = dups = rebound = 0
             try:
                 if batch_files:
                     await background_turn("bulk_index_database_write")
-                    new_saves, dups = await retry_with_backoff(
-                        lambda: db.save_files_bulk(batch_files),
-                        attempts=4,
-                        base_delay=0.75,
-                        max_delay=6.0,
-                        jitter=0.5,
-                        should_retry=lambda exc: not isinstance(
-                            exc, AllClustersFullError
-                        ),
-                        on_retry=note_retry,
-                    )
+                    new_files = batch_files
+                    if rebinding:
+                        # Existing rows (matched by file_unique_id /
+                        # telegram_identity) take this bot's file_id; only
+                        # files missing from the library are saved as new.
+                        rebound, dups, new_files = await save_with_retry(
+                            lambda: db.rebind_files(batch_files, bot_id)
+                        )
+                    if new_files:
+                        new_saves, more_dups = await save_with_retry(
+                            lambda: db.save_files_bulk(new_files)
+                        )
+                        dups += more_dups
             except AllClustersFullError as error:
                 progress.duplicates += error.duplicates
                 await _record_failed_range(
@@ -262,7 +317,7 @@ async def run_indexer(
             try:
                 await background_turn("bulk_index_checkpoint")
                 await retry_with_backoff(
-                    lambda: db.set_index_progress(chat_id, end_id),
+                    lambda: db.set_index_progress(chat_id, end_id, **checkpoint_kwargs),
                     attempts=3,
                     base_delay=0.5,
                     max_delay=3.0,
@@ -296,6 +351,7 @@ async def run_indexer(
                 duplicates=dups,
                 skipped=len(message_ids) - len(batch_files),
             )
+            progress.rebound += rebound
             current_id = end_id + 1
             if time.monotonic() >= next_ui_update or current_id > last_msg_id:
                 await _edit_live_status(chat_id, "running")
@@ -305,11 +361,20 @@ async def run_indexer(
         await _edit_live_status(chat_id, "complete")
         await db.release_index_task(chat_id, lock_token, "complete")
         total_in_db = await db.get_total_files()
+        rebind_text = ""
+        if rebinding:
+            counts = await db.count_file_bots(bot_id)
+            rebind_text = (
+                f"🔁 **Rebound in this run:** `{progress.rebound:,}`\n"
+                f"🤖 **Rows for this bot:** `{counts['current']:,}`\n"
+                f"⏳ **Rows still on another bot:** `{counts['other']:,}`\n"
+            )
         _spawn_index_log(
             send_smart_log(
                 client,
-                f"📦 **#IndexComplete**\n\n"
+                f"📦 **#{'RebindComplete' if rebinding else 'IndexComplete'}**\n\n"
                 f"📺 **Channel:** `{chat_id}`\n"
+                f"{rebind_text}"
                 f"✅ **Files saved:** `{progress.saved:,}`\n"
                 f"♻️ **Already indexed:** `{progress.duplicates:,}`\n"
                 f"⏭ **Skipped:** `{progress.skipped:,}`\n"
@@ -354,9 +419,10 @@ async def run_indexer_worker(client: Client):
                     policy=BACKGROUND_RETRY,
                     retry_safe=False,
                 )
+            mode = task.get("mode") or INDEX_MODE
             start_id = max(
                 int(task.get("start_id", 1)),
-                (await db.get_index_progress(chat_id)) + 1,
+                (await db.get_index_progress(progress_key(chat_id, mode))) + 1,
             )
             await run_indexer(
                 client,
@@ -365,6 +431,7 @@ async def run_indexer_worker(client: Client):
                 int(task["last_msg_id"]),
                 start_id,
                 lock_token,
+                mode=mode,
             )
         except asyncio.CancelledError:
             await db.release_index_task(chat_id, lock_token, "queued")
@@ -444,10 +511,14 @@ async def forward_indexer(client: Client, message: Message):
         f"🔄 **Next message:** `{next_message:,}`\n"
         if saved_progress > 0 else ""
     )
+    task = await db.get_index_task_document(chat_id) or {}
+    if task.get("state") in ACTIVE_TASK_STATES:
+        resume_text += f"🧭 **Active job:** `{_mode_label(task.get('mode'))}` ({task['state']})\n"
 
     markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("🚀 Start Super-Index", callback_data=f"bulkindex#{chat_id}#{last_msg_id}")],
         [InlineKeyboardButton("🔄 Reset & Start Fresh", callback_data=f"resetidx#{chat_id}#{last_msg_id}")],
+        [InlineKeyboardButton("🔁 Rebind (after a bot switch)", callback_data=f"rebindidx#{chat_id}#{last_msg_id}")],
         [InlineKeyboardButton("❌ Cancel", callback_data="close_data")]
     ])
 
@@ -474,6 +545,8 @@ async def start_bulk_index(client: Client, callback: CallbackQuery):
         )
 
     await answer_callback_safely(callback, "⏳ Starting indexer…")
+    if conflict := await _other_mode_active(chat_id, INDEX_MODE):
+        return await callback.message.edit_text(conflict)
 
     # Fetch state from MongoDB instead of the deleted RAM dictionary
     state = await db.get_index_task(chat_id)
@@ -532,6 +605,9 @@ async def reset_and_index(client: Client, callback: CallbackQuery):
             callback, "❌ Malformed callback.", show_alert=True
         )
 
+    if conflict := await _other_mode_active(chat_id, INDEX_MODE):
+        await answer_callback_safely(callback, "A rebind is active", show_alert=True)
+        return await callback.message.edit_text(conflict)
     await answer_callback_safely(callback, "🔄 Resetting progress…")
     await db.clear_index_progress(chat_id)
     status_msg = await callback.message.edit_text("⏳ **Progress reset. Starting from message 1...**")
@@ -550,6 +626,80 @@ async def reset_and_index(client: Client, callback: CallbackQuery):
         f"🔄 **#IndexReset**\n\n📦 Channel: `{chat_id}`\n"
         f"🎯 Total: `{last_msg_id}`\nStarting fresh from message 1."
     ), chat_id, "reset")
+
+
+@Client.on_callback_query(filters.regex(r"^rebindidx#") & filters.user(ADMIN_ID))
+async def start_rebind(client: Client, callback: CallbackQuery):
+    """Queue a rebind run: same worker, controls and progress UI as indexing,
+    with its own checkpoint (resumes where it stopped)."""
+    try:
+        _, chat_id_str, last_msg_id_str = callback.data.split("#")
+        chat_id = int(chat_id_str)
+        last_msg_id = int(last_msg_id_str)
+    except (ValueError, IndexError):
+        return await answer_callback_safely(callback, "❌ Malformed callback.", show_alert=True)
+
+    await answer_callback_safely(callback, "⏳ Starting rebind…")
+    await _queue_rebind(client, callback, chat_id, last_msg_id)
+
+
+@Client.on_callback_query(filters.regex(r"^rebindreset#") & filters.user(ADMIN_ID))
+async def restart_rebind(client: Client, callback: CallbackQuery):
+    """Run the rebind again from message 1 (e.g. after a rollback, or to fix
+    rows marked needs_rebind in an already scanned range)."""
+    try:
+        _, chat_id_str, last_msg_id_str = callback.data.split("#")
+        chat_id = int(chat_id_str)
+        last_msg_id = int(last_msg_id_str)
+    except (ValueError, IndexError):
+        return await answer_callback_safely(callback, "❌ Malformed callback.", show_alert=True)
+    await answer_callback_safely(callback, "🔁 Restarting rebind…")
+    if conflict := await _other_mode_active(chat_id, REBIND_MODE):
+        return await callback.message.edit_text(conflict)
+    if await db.get_index_task(chat_id) == "running":
+        return await callback.message.edit_text("⚠️ **This channel is already being indexed.**")
+    await db.clear_rebind_progress(chat_id)
+    await _queue_rebind(client, callback, chat_id, last_msg_id)
+
+
+async def _queue_rebind(client, callback, chat_id, last_msg_id):
+    if conflict := await _other_mode_active(chat_id, REBIND_MODE):
+        return await callback.message.edit_text(conflict)
+    if await db.get_index_task(chat_id) == "running":
+        return await callback.message.edit_text("⚠️ **This channel is already being indexed.**")
+    saved_progress = await db.get_index_progress(progress_key(chat_id, REBIND_MODE))
+    start_id = max(1, saved_progress + 1)
+    if start_id > last_msg_id:
+        return await callback.message.edit_text(
+            f"✅ **Rebind already done** through message `{saved_progress:,}`.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🔁 Rebind again from message 1", callback_data=f"rebindreset#{chat_id}#{last_msg_id}"
+            )]]),
+        )
+    status_msg = await callback.message.edit_text("⏳ **Starting rebind…**")
+    await db.enqueue_index_task(
+        chat_id,
+        last_msg_id,
+        start_id,
+        callback.message.chat.id,
+        status_msg.id,
+        callback.from_user.id,
+        mode=REBIND_MODE,
+    )
+    await status_msg.edit_text(
+        "✅ **Rebind queued**\n\n"
+        f"Messages `{start_id:,}-{last_msg_id:,}` get this bot's file IDs. "
+        "Progress is saved after every batch."
+    )
+    _spawn_index_log(
+        send_smart_log(
+            client,
+            f"🔁 **#RebindRequest**\n\n📦 Channel: `{chat_id}`\n"
+            f"🎯 Messages: `{start_id:,}-{last_msg_id:,}`",
+        ),
+        chat_id,
+        "rebind",
+    )
 
 
 # --- CONTROL BUTTON CALLBACKS ---

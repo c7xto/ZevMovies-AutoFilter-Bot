@@ -31,7 +31,9 @@ class IndexProgress:
     first_id: int
     last_id: int
     now: callable = time.monotonic
+    mode: str = "index"  # "rebind": existing rows get this bot's file_ids
     checkpoint: int = field(init=False)
+    rebound: int = 0
     scanned: int = 0
     media: int = 0
     saved: int = 0
@@ -108,11 +110,17 @@ class IndexProgress:
         }
         speed = self.rolling_speed
         eta = "Paused" if state == "paused" else readable_duration(self.eta)
+        title = titles.get(state, titles["running"])
+        rebound = ""
+        if self.mode == "rebind":
+            title = title.replace("Indexer", "Rebind")
+            rebound = f"🔁 Rebound  `{self.rebound:,}`\n"
         return (
-            f"{titles.get(state, titles['running'])}\n"
+            f"{title}\n"
             f"{progress_bar(self.percentage)}  `{self.percentage:.1f}%`\n\n"
             f"📨 Scanned  `{self.scanned:,} / {self.total:,}`\n"
             f"🎞 Media    `{self.media:,}`\n"
+            f"{rebound}"
             f"✅ Saved    `{self.saved:,}`\n"
             f"♻️ Existing `{self.duplicates:,}`\n"
             f"⏭ Skipped  `{self.skipped:,}`\n\n"

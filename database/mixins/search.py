@@ -90,7 +90,10 @@ class SearchMixin:
         next_cursor = dict(cursor)
         for _, index, document in consumed:
             next_cursor[str(index)] = str(document["_id"])
-        files = deduplicate_search_results([document for _, _, document in consumed])
+        # Rows Telegram refused (needs_rebind) stay hidden until a rebind run.
+        files = deduplicate_search_results(
+            [document for _, _, document in consumed if not document.get("needs_rebind")]
+        )
         has_more = len(merged) > len(consumed) or any(
             len(shard_documents) > max_results
             for _, shard_documents in cluster_results
@@ -216,7 +219,7 @@ class SearchMixin:
         if not words:
             return []
         filter_mongo = {"search_tokens": {"$all": words}}
-        projection = {"file_name": 1, "file_size": 1, "file_id": 1}
+        projection = {"file_name": 1, "file_size": 1, "file_id": 1, "needs_rebind": 1}
 
         async def _fetch(index):
             try:
@@ -224,7 +227,7 @@ class SearchMixin:
                     cursor = (
                         self.file_cols[index].find(filter_mongo, projection).limit(limit).max_time_ms(3000)
                     )
-                    return [doc async for doc in cursor]
+                    return [doc async for doc in cursor if not doc.get("needs_rebind")]
             except Exception as e:
                 logger.warning(
                     "Search fetch Cluster %s skipped error_type=%s", index + 1, type(e).__name__

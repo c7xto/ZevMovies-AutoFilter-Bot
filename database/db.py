@@ -1630,12 +1630,13 @@ class Database(
         """Compatibility wrapper with a hard cap; prefer the streaming iterator."""
         return [match async for match in self.iter_matching_requests(file_name, max_matches=limit)]
 
-    async def set_index_progress(self, chat_id, msg_id):
+    async def set_index_progress(self, chat_id, msg_id, progress_key=None):
+        """``progress_key`` keeps a separate checkpoint (e.g. a rebind run)."""
         if self.main_db is None:
             raise RuntimeError("Operations database is unavailable")
         result = await self.main_db["settings"].update_one(
             {"_id": "index_progress"},
-            {"$set": {str(chat_id): msg_id}},
+            {"$set": {str(progress_key or chat_id): msg_id}},
             upsert=True,
         )
         if not result.acknowledged:

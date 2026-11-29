@@ -119,8 +119,9 @@ remote, or an older private checkout).
      existing `origin`).
 6. **Start with `python run.py`** (not `python bot.py`).
 
-Renamed runtime files: the session file is now `moviehub-all-in-one.session` and the lock
-`moviehub.lock`. If only an older `*-all-in-one.session` exists in `runtime/`, the bot keeps
-using it (and logs that once) instead of asking for a new login. The bot also refuses to
+Renamed runtime files: the session file is now `moviehub-<bot id>.session` (the number before
+`:` in `BOT_TOKEN`) and the lock `moviehub.lock`. An older `*-all-in-one.session` in `runtime/`
+is kept in use (and logged once) only while it belongs to the same bot id, so changing
+`BOT_TOKEN` to another bot starts a fresh login for that bot. The bot also refuses to
 start while another instance holds any other `*.lock` in `runtime/`, so an old instance that
 is still running under the old lock name is detected.

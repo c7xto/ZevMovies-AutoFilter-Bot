@@ -38,6 +38,7 @@ ICON_REQUEST = "📝"
 BTN_BROWSE_MOVIES = "🎬 Browse movies"
 BTN_OPEN_WEBAPP = f"🎬 Open {ui_text.BRAND}"
 WEBAPP_OPEN_CALLBACK = "webapp_open"
+MOVED_PAYLOAD = "moved"  # /start payload used by tools/moved_bot.py
 WEBAPP_READY_TEXT = (
     f"🎬 Tap below to open {ui_text.BRAND}.\n"
     f"You can also open it any time with the {MENU_BUTTON_TEXT} button next to the message box."
@@ -406,16 +407,19 @@ async def start_handler(client: Client, message: Message):
         except Exception:
             pass
 
+    payload = message.command[1] if len(message.command) > 1 else ""
+    if payload == MOVED_PAYLOAD:
+        payload = ""  # from the old bot's "we moved" notice: show the normal welcome
+
     # Catch Group Search Deep-Links
-    if len(message.command) > 1 and message.command[1].startswith("search_"):
-        query = message.command[1].replace("search_", "").replace("_", " ")
+    if payload.startswith("search_"):
+        query = payload.replace("search_", "").replace("_", " ")
         from plugins.filter import auto_filter
 
         return await auto_filter(client, message, manual_query=query)
 
     # 3. Deep-link dispatch — one clearly separated handler per payload type.
-    if len(message.command) > 1:
-        payload = message.command[1]
+    if payload:
         if payload.startswith("release_"):
             from plugins.live_library import store
 

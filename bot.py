@@ -93,7 +93,7 @@ from plugins.process_lock import (
     ProcessLockError,
     acquire_process_lock,
     prepare_private_runtime_dir,
-    resolve_session_name,
+    resolve_bot_session_name,
 )
 
 try:
@@ -148,7 +148,9 @@ class AutoFilterBot(Client):
     def __init__(self):
         SESSION_WORKDIR.mkdir(parents=True, exist_ok=True)
         super().__init__(
-            name=resolve_session_name(SESSION_WORKDIR, "moviehub-all-in-one"),
+            # Named after the token's bot id: a new BOT_TOKEN never reuses
+            # another bot's session file.
+            name=resolve_bot_session_name(SESSION_WORKDIR, BOT_TOKEN),
             api_id=API_ID,
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,

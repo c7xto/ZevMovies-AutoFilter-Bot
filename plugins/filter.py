@@ -25,6 +25,7 @@ from plugins.mobile_ui import (
     display_width,
 )
 from database.db import db, primary_search_identity
+from database.file_bot import is_stale_file
 from database.local_state import local_state
 from plugins.access_policy import enforce_user_action
 from plugins.callbacks import answer_callback_safely
@@ -731,6 +732,12 @@ def _build_caption(config, file_data, delete_minutes, bot_username):
     return ui_text.file_caption(shown_name, audio=f_lang if f_lang not in ("Other", "") else None)
 
 
+FILE_REFRESHING_TEXT = (
+    "🔄 <b>This file is being refreshed</b>\n\n"
+    "The library is being updated. Please try again a little later."
+)
+
+
 def _default_main_channel_link() -> str:
     """Fallback for the main-channel button (MAIN_CHANNEL_LINK env); '' hides it."""
     return os.getenv("MAIN_CHANNEL_LINK", "").strip()
@@ -800,15 +807,36 @@ async def _send_cached_file(
     follow-up (season batches send one note for the whole batch)."""
     delete_seconds = int(config.get("auto_delete_time", 300))
     delete_minutes = max(1, delete_seconds // 60)
-    try:
-        sent = await telegram_call(
-            lambda: client.send_cached_media(
+    caption = _build_caption(config, file_data, delete_minutes, client.me.username)
+    if is_stale_file(file_data):
+        # The file_id belongs to another bot (a rebind is under way): never
+        # try it. Copy from the source channel when the row says where.
+        source_chat, source_message = file_data.get("source_chat_id"), file_data.get("source_message_id")
+        if not (source_chat and source_message):
+            await client.send_message(chat_id, FILE_REFRESHING_TEXT, parse_mode=ParseMode.HTML)
+            return False
+
+        def send():
+            return client.copy_message(
                 chat_id=chat_id,
-                file_id=file_data["file_id"],
-                caption=_build_caption(config, file_data, delete_minutes, client.me.username),
+                from_chat_id=source_chat,
+                message_id=source_message,
+                caption=caption,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_delivery_markup(config),
-            ),
+            )
+    else:
+        def send():
+            return client.send_cached_media(
+                chat_id=chat_id,
+                file_id=file_data["file_id"],
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_delivery_markup(config),
+            )
+    try:
+        sent = await telegram_call(
+            send,
             route=route,
             policy=DELIVERY_RETRY,
             retry_safe=True,
@@ -848,14 +876,12 @@ async def _send_cached_file(
         MediaEmpty,
         MediaInvalid,
     ) as exc:
-        await db.delete_file_by_id(file_data["file_id"])
-        await client.send_message(
-            chat_id,
-            "❌ <b>File unavailable</b>\n\n"
-            "This cached file expired and was removed from search. Please search again.",
-            parse_mode=ParseMode.HTML,
-        )
-        logger.warning("Removed invalid cached file %s: %s", file_data["file_id"], exc)
+        # Telegram refused the file_id (wrong bot, expired reference...). That
+        # does not prove the file is gone: hide the row until a rebind run
+        # gives it a working file_id, never delete it here.
+        await db.mark_file_needs_rebind(file_data["file_id"])
+        await client.send_message(chat_id, FILE_REFRESHING_TEXT, parse_mode=ParseMode.HTML)
+        logger.warning("Cached file marked needs_rebind file=%s: %s", file_obj_id, type(exc).__name__)
         return False
     except Exception as exc:
         await client.send_message(chat_id, "❌ Could not send this file right now. Please try again.")

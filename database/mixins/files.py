@@ -12,7 +12,8 @@ from database.search_text import (
     normalize_file_name,
     search_tokens_for_name,
 )
-from database.duplicate_spool import registry_identity_document
+from database.duplicate_spool import registry_identity_document, telegram_file_identity
+from database.file_bot import current_file_bot
 
 logger = logging.getLogger("database.db")
 
@@ -73,6 +74,8 @@ class FilesMixin:
         }
         if file_unique_id:
             file_doc["file_unique_id"] = file_unique_id
+        if current_file_bot():
+            file_doc["file_bot"] = current_file_bot()
         try:
             router = getattr(self, "shard_router", None)
             candidates = router.candidates() if router is not None else range(len(self.file_cols))
@@ -343,6 +346,8 @@ class FilesMixin:
             file_doc["language_tags"] = language_tags_for_name(file_doc["file_name"])
             if not file_doc.get("file_unique_id"):
                 file_doc.pop("file_unique_id", None)
+            if current_file_bot():
+                file_doc.setdefault("file_bot", current_file_bot())
             normalized_files.append(file_doc)
 
         # De-duplicate the incoming batch before reserving IDs. Filtering via
@@ -462,6 +467,97 @@ class FilesMixin:
             self._invalidate_file_count()
             await self.increment_language_counters(saved_documents, 1)
         return saved_total, duplicates
+
+    async def rebind_files(self, files: list, bot_id: str) -> tuple:
+        """Point existing rows at ``bot_id``'s file_ids (after a bot switch).
+
+        Each incoming file is matched to its registry row by the
+        bot-independent ``file_unique_id`` or ``telegram_identity``. The movie
+        row is updated first (file_id, file_bot, source message; the
+        ``needs_rebind`` mark is cleared), then the registry's file_id, so a
+        retry after a partial failure converges. Returns ``(rebound,
+        already_current, unmatched_files)``; unmatched files are new and can
+        be saved normally."""
+        if not files:
+            return 0, 0, []
+        items = [
+            (item, item.get("file_unique_id") or "", telegram_file_identity(item["file_id"]))
+            for item in files
+        ]
+        unique_ids = [uid for _, uid, _ in items if uid]
+        identities = [tid for _, _, tid in items if tid]
+        registry = {}
+        if self.registry_col is not None and (unique_ids or identities):
+            clauses = []
+            if unique_ids:
+                clauses.append({"file_unique_id": {"$in": unique_ids}})
+            if identities:
+                clauses.append({"telegram_identity": {"$in": identities}})
+            cursor = self.registry_col.find(
+                {"$or": clauses},
+                {"file_id": 1, "file_unique_id": 1, "telegram_identity": 1, "cluster": 1},
+            )
+            async for document in cursor:
+                for key in (document.get("file_unique_id"), document.get("telegram_identity")):
+                    if key:
+                        registry.setdefault(key, document)
+
+        rebound = current = 0
+        unmatched = []
+        seen = set()
+        shard_ops = {}
+        registry_ops = []
+        for item, uid, tid in items:
+            document = registry.get(uid) or registry.get(tid)
+            if document is None:
+                unmatched.append(item)
+                continue
+            if document["_id"] in seen:
+                current += 1  # the same media posted twice: keep the first copy
+                continue
+            seen.add(document["_id"])
+            old_id, new_id = document["file_id"], item["file_id"]
+            fields = {"file_id": new_id, "file_bot": str(bot_id)}
+            for key in ("source_chat_id", "source_message_id"):
+                if item.get(key) is not None:
+                    fields[key] = item[key]
+            operation = UpdateOne(
+                {"file_id": old_id}, {"$set": fields, "$unset": {"needs_rebind": ""}}
+            )
+            cluster = document.get("cluster")
+            if isinstance(cluster, int) and 1 <= cluster <= len(self.file_cols):
+                targets = [cluster - 1]
+            else:
+                targets = range(len(self.file_cols))
+            for index in targets:
+                shard_ops.setdefault(index, []).append(operation)
+            if old_id == new_id:
+                current += 1
+            else:
+                registry_ops.append((document["_id"], new_id, targets))
+
+        # Any shard failure raises before the registry moves, so the caller
+        # retries the whole batch instead of leaving a half-rebound row.
+        for index, operations in shard_ops.items():
+            await self.file_cols[index].bulk_write(operations, ordered=False)
+
+        # Move the registry only for rows that really carry the new file_id
+        # now; a registry entry whose movie row was not found stays as it is.
+        verified = set()
+        new_ids = [new_id for _, new_id, _ in registry_ops]
+        for index in {index for _, _, targets in registry_ops for index in targets}:
+            cursor = self.file_cols[index].find({"file_id": {"$in": new_ids}}, {"file_id": 1})
+            verified.update([document["file_id"] async for document in cursor])
+        updates = []
+        for registry_id, new_id, _ in registry_ops:
+            if new_id in verified:
+                updates.append(UpdateOne({"_id": registry_id}, {"$set": {"file_id": new_id}}))
+            else:
+                logger.warning("Rebind skipped registry %s: no movie row matched its file_id", registry_id)
+        if updates:
+            await self.registry_col.bulk_write(updates, ordered=False)
+        rebound = len(updates)
+        return rebound, current, unmatched
 
     async def _release_registry_ids(self, file_ids, batch_size=500):
         """Release registry claims only when no physical row remains.

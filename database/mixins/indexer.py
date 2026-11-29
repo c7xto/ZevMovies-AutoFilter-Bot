@@ -58,9 +58,27 @@ class IndexerMixin:
             if chat_id is None:
                 await settings.delete_one({"_id": "index_progress"})
             else:
-                await settings.update_one({"_id": "index_progress"}, {"$unset": {str(chat_id): ""}})
+                keys = {str(chat_id): ""}
+                keys.update(dict.fromkeys(await self._rebind_progress_keys(chat_id), ""))
+                await settings.update_one({"_id": "index_progress"}, {"$unset": keys})
         except Exception as e:
             logger.warning(f"clear_index_progress failed: {e}")
+
+    async def _rebind_progress_keys(self, chat_id) -> list:
+        """Every bot's ``rebind:<bot id>:<chat>`` checkpoint for this chat."""
+        data = await self.main_db["settings"].find_one({"_id": "index_progress"}) or {}
+        suffix = f":{chat_id}"
+        return [key for key in data if key.startswith("rebind:") and key.endswith(suffix)]
+
+    async def clear_rebind_progress(self, chat_id) -> None:
+        """Forget the rebind checkpoints of one chat so a rebind starts at 1."""
+        if self.main_db is None:
+            return
+        keys = await self._rebind_progress_keys(chat_id)
+        if keys:
+            await self.main_db["settings"].update_one(
+                {"_id": "index_progress"}, {"$unset": dict.fromkeys(keys, "")}
+            )
 
     async def set_index_task(self, chat_id, state):
         if self.indexer_col is None:
@@ -84,6 +102,7 @@ class IndexerMixin:
         admin_chat_id: int,
         status_message_id: int,
         requested_by: int,
+        mode: str = "index",
     ):
         if self.indexer_col is None:
             raise RuntimeError("Indexer task collection is unavailable")
@@ -92,6 +111,7 @@ class IndexerMixin:
             {"_id": str(chat_id)},
             {
                 "$set": {
+                    "mode": mode,
                     "chat_id": int(chat_id),
                     "last_msg_id": int(last_msg_id),
                     "start_id": int(start_id),
