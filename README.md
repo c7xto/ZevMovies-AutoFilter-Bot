@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/movie_hub_start_preview.gif" width="100%" alt="Movie Hub pixel-art banner: a drive-in cinema beside a koi pond at night">
+  <img src="assets/movie_hub_start_preview.gif" width="100%" alt="Zev Movies pixel-art banner: a drive-in cinema beside a koi pond at night">
 </p>
 
-<h1 align="center">🎬 Movie Hub Auto-Filter Bot</h1>
+<h1 align="center">🎬 Zev Movies Auto-Filter Bot</h1>
 
 <p align="center">
   <b>A self-hosted Telegram movie and series search bot with its own mini app.</b><br>
@@ -29,9 +29,9 @@
 
 ---
 
-## 🍿 What is Movie Hub?
+## 🍿 What is Zev Movies?
 
-Movie Hub is an **auto-filter bot**: you upload movies and series to a private Telegram
+Zev Movies is an **auto-filter bot**: you upload movies and series to a private Telegram
 channel, the bot indexes them into MongoDB, and anyone can search by title in a private
 chat, a group or a Telegram mini app. The bot sends the file straight into the chat.
 
@@ -135,8 +135,8 @@ You need Python 3.13, Git, and about 15 minutes.
 **5. Download and install.**
 
 ```bash
-git clone https://github.com/c7xto/MovieHub-AutoFilter-Bot.git
-cd MovieHub-AutoFilter-Bot
+git clone https://github.com/c7xto/Zev-Movies-AutoFilter-Bot.git
+cd Zev-Movies-AutoFilter-Bot
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -223,14 +223,14 @@ Clone and configure as in the quick start, then create `/etc/systemd/system/movi
 
 ```ini
 [Unit]
-Description=Movie Hub bot
+Description=Zev Movies bot
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=moviehub
-WorkingDirectory=/home/moviehub/MovieHub-AutoFilter-Bot
-ExecStart=/home/moviehub/MovieHub-AutoFilter-Bot/.venv/bin/python run.py
+WorkingDirectory=/home/moviehub/Zev-Movies-AutoFilter-Bot
+ExecStart=/home/moviehub/Zev-Movies-AutoFilter-Bot/.venv/bin/python run.py
 Restart=always
 KillSignal=SIGTERM
 TimeoutStopSec=60
