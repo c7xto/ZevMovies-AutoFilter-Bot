@@ -12,12 +12,16 @@ this module only refines its result for mini app tiles:
   "Hindi", "1080p", "Tam", ...) and a trailing "Part/Parte N" (parts also
   need a year; two part numbers of one title and year count too).
   Sequels such as "KGF Chapter 2" or "Drishyam 2" are never shortened;
+* split titles (same kind): "X Chapter/Ch/Vol 1" and the bare "X" of the
+  same year are one title (keyed by the bare name, shown with the suffix);
+  a yearless copy joins the dated title with the same name when there is
+  exactly one such year (remakes keep yearless copies apart);
 * display: "Don t" -> "Don't", "Dog s" -> "Dog's" (stored names have the
   apostrophe replaced by a space).
 """
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from plugins.filter import _is_metadata_word  # read-only reuse of the bot's metadata words
 
@@ -28,6 +32,10 @@ _SIZE_RE = re.compile(r"\d+(?:\.\d+)?(?:m|mb|g|gb)", re.IGNORECASE)
 _LEADING_JUNK = {"title", "movies"}
 _PART_WORDS = {"part", "parte", "pt", "partie"}
 _PART_FUSED_RE = re.compile(r"(?:part|parte|pt)([1-9])", re.IGNORECASE)
+# "Chapter 1"/"Ch 1"/"Vol 1" (casefolded key words): the first film of a
+# numbered series, the same film as its bare name. Higher numbers are sequels.
+_FIRST_WORDS = {"chapter", "chap", "ch", "vol", "volume"}
+_FIRST_FUSED_RE = re.compile(r"(?:chapter|chap|ch|vol|volume)0?1")
 # Short site tags in lenticular/full-width brackets ("【CP】"), which the
 # bot's display title keeps.
 _WIDE_TAG_RE = re.compile(r"[【〔［][^】〕］]{0,24}[】〕］]")
@@ -206,6 +214,7 @@ def merge_variants(entries):
             redirect.setdefault(entry["own_key"], best)
         chosen.append(best or (entry["own_key"], tokens))
 
+    words = []  # final key words per entry
     for entry, (key, tokens) in zip(entries, chosen):
         for _ in range(MAX_LEADING_TAGS + 2):  # "TIF HW X" -> "HW X" -> "X"
             hop = redirect.get(key)
@@ -214,7 +223,59 @@ def merge_variants(entries):
             key, tokens = hop
         entry["key"] = key
         entry["title"] = display_title(tokens)
+        words.append(key_words(tokens))
+    _merge_splits(entries, words, _key)
     return entries
+
+
+def _first_base(words):
+    """Key words without a trailing "Chapter/Ch/Vol 1", else None."""
+    if len(words) >= 3 and words[-2] in _FIRST_WORDS and words[-1] in ("1", "01"):
+        return words[:-2]
+    if len(words) >= 2 and _FIRST_FUSED_RE.fullmatch(words[-1]):
+        return words[:-1]
+    return None
+
+
+def _merge_splits(entries, words, make_key):
+    """Join split titles after the variant merge (see the module notes)."""
+    # "X Chapter 1" / "X Ch 1" / "X Vol 1" / "X", one kind and year -> key of X.
+    clusters = defaultdict(set)
+    for entry, own in zip(entries, words):
+        if entry["year"]:
+            target = make_key(entry["kind"], _first_base(own) or own, entry["year"])
+            clusters[target].add(entry["key"])
+    suffixed = defaultdict(Counter)  # merged key -> titles that carry the suffix
+    for entry, own in zip(entries, words):
+        if not entry["year"]:
+            continue
+        base = _first_base(own)
+        target = make_key(entry["kind"], base or own, entry["year"])
+        if len(clusters[target]) > 1:
+            entry["key"] = target
+            if base:
+                suffixed[target][entry["title"]] += 1
+    for entry in entries:
+        if entry["key"] in suffixed:  # the full name ("KGF Chapter 1") finds the poster
+            entry["title"] = suffixed[entry["key"]].most_common(1)[0][0]
+
+    # A yearless copy joins the one dated title it names (same kind).
+    dated = defaultdict(set)   # (kind, words) -> dated keys
+    shown = defaultdict(Counter)
+    years = {}
+    for entry, own in zip(entries, words):
+        if entry["year"]:
+            dated[(entry["kind"], own)].add(entry["key"])
+            shown[entry["key"]][entry["title"]] += 1
+            years[entry["key"]] = entry["year"]
+    for entry, own in zip(entries, words):
+        if entry["year"]:
+            continue
+        keys = dated.get((entry["kind"], own), ())
+        if len(keys) == 1:
+            (key,) = keys
+            entry["key"], entry["year"] = key, years[key]
+            entry["title"] = shown[key].most_common(1)[0][0]
 
 
 def _compact(token):
