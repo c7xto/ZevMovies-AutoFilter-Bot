@@ -118,7 +118,7 @@ Interface in English and Malayalam. The bot name is configurable with `BOT_NAME`
 </tr>
 </table>
 
-<sub>Neutral placeholder wireframes. The mini app's dev fixtures use made-up demo titles.</sub>
+<sub>Screenshots use made-up demo titles from the mini app's dev fixtures.</sub>
 
 ## 🚀 Quick start
 
