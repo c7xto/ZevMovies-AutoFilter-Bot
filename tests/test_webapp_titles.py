@@ -82,6 +82,80 @@ def test_trailing_language_or_quality_word_merges_only_into_an_existing_title():
     }
 
 
+@pytest.mark.parametrize("stored", [False, True], ids=["raw", "stored"])
+def test_first_chapter_merges_with_the_bare_name_of_the_same_year(stored):
+    names = [
+        "Zorvan 2019 Kannada 720p.mkv",
+        "Zorvan.Chapter.1.2019.1080p.mkv",
+        "Zorvan Chapter 1 (2019) Tamil 720p.mkv",
+        "Zorvan.Ch.1.2019.mkv",
+        "Zorvan Vol1 2019 480p.mkv",
+        "Zorvan Chapter 2 2022 Tamil 720p.mkv",   # sequel: its own title
+        "Zorvan Chapter 2 2019 720p.mkv",         # a second chapter is never the bare film
+        "Halvard Vol 1 2016 720p.mkv",
+        "Halvard 2012 1080p.mkv",                 # other year: kept apart
+    ]
+    names = [normalize_file_name(n) if stored else n for n in names]
+    assert _groups(names) == [
+        ("m:zorvan|2019", "Zorvan Chapter 1", 5),
+        ("m:zorvan chapter 2|2022", "Zorvan Chapter 2", 1),
+        ("m:zorvan chapter 2|2019", "Zorvan Chapter 2", 1),
+        ("m:halvard vol 1|2016", "Halvard Vol 1", 1),
+        ("m:halvard|2012", "Halvard", 1),
+    ]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["raw", "stored"])
+def test_yearless_copy_joins_the_single_dated_title(stored):
+    names = [
+        "Kestrel 720p HDRip.mkv",                 # first: the group still gets the year
+        "Kestrel 2023 Tamil 1080p.mkv",
+        "Kestrel Tamil 480p.mkv",
+        "Zorvan Chapter 1 720p.mkv",              # yearless suffix copy of a merged title
+        "Zorvan 2019 720p.mkv",
+        "Zorvan Chapter 1 2019 1080p.mkv",
+        "Brimvale 1999 720p.mkv",                 # two years (remake): yearless stays apart
+        "Brimvale 2021 1080p.mkv",
+        "Brimvale HDRip.mkv",
+        "Ostrava 720p.mkv",                       # no dated copy at all
+    ]
+    names = [normalize_file_name(n) if stored else n for n in names]
+    assert _groups(names) == [
+        ("m:kestrel|2023", "Kestrel", 3),
+        ("m:zorvan|2019", "Zorvan Chapter 1", 3),
+        ("m:brimvale|1999", "Brimvale", 1),
+        ("m:brimvale|2021", "Brimvale", 1),
+        ("m:brimvale|", "Brimvale", 1),
+        ("m:ostrava|", "Ostrava", 1),
+    ]
+    entries = srv._annotate([doc(1, names[0]), doc(2, names[1])])
+    assert [e["year"] for e in entries] == ["2023", "2023"]
+
+
+def test_yearless_series_episodes_join_the_dated_series_of_the_same_kind():
+    names = [
+        "Quillshore S01E01 720p.mkv",
+        "Quillshore 2020 S01E02 720p.mkv",
+        "Quillshore 720p.mkv",                    # a movie file: other kind, own title
+    ]
+    assert _groups(names) == [
+        ("s:quillshore|2020", "Quillshore", 2),
+        ("m:quillshore|", "Quillshore", 1),
+    ]
+
+
+async def test_title_key_of_a_yearless_copy_finds_the_dated_group():
+    store = FakeStore(results=[doc(1, "Kestrel 720p.mkv"), doc(2, "Kestrel 2023 Tamil 1080p.mkv")])
+    client = TestClient(TestServer(srv.create_app(TOKEN, store)))
+    await client.start_server()
+    try:
+        response = await post(client, "/api/title", {"key": "m:kestrel|"})
+        assert response.status == 200
+        assert len((await response.json())["files"]) == 2
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize("raw,expected", [
     ("Don't.Trouble.the.Trouble.2024.Telugu.1080p.mkv", "Don't Trouble the Trouble"),
     ("Can't.Hardly.Wait.1998.720p.mkv", "Can't Hardly Wait"),
