@@ -182,7 +182,7 @@ python run.py
 | `API_ID`, `API_HASH` | ✅ | Telegram API credentials from my.telegram.org |
 | `BOT_TOKEN` | ✅ | Bot token from @BotFather |
 | `ADMIN_ID` | ✅ | Comma-separated numeric user IDs allowed to use admin commands |
-| `BOT_NAME` | | Name shown in messages and buttons (default `Movie Hub`) |
+| `BOT_NAME` | | Name shown in messages and buttons (default `Zev Movies`) |
 | `SESSION_WORKDIR` | | Folder for session, lock and readiness files (default `runtime`) |
 | `DATABASE_URI` | ✅ | Primary MongoDB movie cluster |
 | `DATABASE_URI_2` … `_5` | | Extra movie clusters; new files go to the first with free space |

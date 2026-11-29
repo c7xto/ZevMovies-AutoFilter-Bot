@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Movie Hub Auto-Filter Bot.
+Thanks for helping improve Zev Movies Auto-Filter Bot.
 
 1. Fork the repository and create a branch from `main`.
 2. Set up a virtual environment and install `requirements-dev.txt`.
