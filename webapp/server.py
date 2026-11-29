@@ -33,7 +33,6 @@ from plugins.filter import (
     FILTER_LANGUAGES,
     QUALITIES,
     _SERIES_RE,
-    _card_subject,
     _display_title,
     _file_button_label,
     _file_languages,
@@ -70,7 +69,10 @@ HOME_TTL = 600                  # whole /api/home response, same for every user
 HOME_SHORT_TTL = 60             # while posters are still being filled in
 RESULTS_TTL = 120               # seconds a query's ordered file list is reused
 RESULTS_CACHE_SIZE = 64
-TMDB_NEW_LOOKUPS_PER_REQUEST = 8
+TMDB_LOOKUP_CONCURRENCY = 4     # card lookups running at once (shared by all requests)
+TMDB_REQUEST_WAIT = 3.5         # a request waits this long; slower lookups finish in the background
+TMDB_BACKGROUND_TIMEOUT = 12.0  # one card lookup (a few searches + details), then a short retry TTL
+TMDB_MAX_QUEUED = 200           # lookups running or waiting at once; beyond that, later requests ask
 TMDB_LOOKUP_TIMEOUT = 3.0
 RATE_LIMITS = {"search": 30, "home": 30, "title": 30, "send": 6}   # per user per minute
 RATE_WINDOW = 60.0
@@ -226,55 +228,98 @@ def _group_title(entries):
 
 
 def _subject(entries):
-    """TMDB subject under the bot's accuracy rule (``_card_subject``)."""
-    title, year = _group_title(entries), entries[0]["year"]
-    return _card_subject([entry["doc"] for entry in entries], f"{title} {year}".strip())
+    """TMDB subject ``(title, year, kind, langs)`` of one title group, or None.
+
+    The group already is one title, kind and year (``titles.merge_variants``),
+    so its cleaned title is what TMDB is asked for; ``tmdb.lookup_card``
+    then accepts only an exact-title entry whose year agrees. ``langs`` are
+    the files' TMDB language codes, used to tell same-title entries apart.
+    """
+    videos = [entry for entry in entries if not _is_subtitle(entry["doc"])]
+    if not videos:
+        return None
+    title, year = _group_title(videos), videos[0]["year"] or ""
+    kind = "tv" if videos[0]["kind"] == "series" else "movie"
+    langs = tuple(sorted({tmdb.LANGUAGE_CODES[lang] for e in videos for lang in e["langs"]
+                          if lang in tmdb.LANGUAGE_CODES}))
+    if not tmdb._card_subject_ok(title, year, kind, langs):
+        return None
+    return title, year, kind, langs
 
 
-# ── TMDB cards (cached, budgeted) ────────────────────────────────────────────
+# ── TMDB cards (cached; every shown title gets a lookup) ─────────────────────
 _MISS = object()
+_LOOKUPS = {}           # subject -> running lookup task (shared by requests)
+_LOOKUP_SLOTS = {}      # event loop -> semaphore bounding concurrent lookups
 
 
 async def card_peek(subject):
     """The card already cached by ``tmdb.lookup_card`` (process memory), or _MISS."""
-    title, year, kind = subject
-    key = stable_cache_key(kind, tmdb.normalize_title(title), str(year))
-    cached = await local_state.get_json(tmdb._CARD_NAMESPACE, key)
-    return _MISS if cached is None else cached.get("card")
+    hit, card = await tmdb.peek_card(*subject)
+    return card if hit else _MISS
 
 
 async def card_lookup(subject):
     if not tmdb.tmdb_configured():
         return None
-    return await tmdb.lookup_card(*subject)
+    return await tmdb.lookup_card(*subject, timeout=TMDB_BACKGROUND_TIMEOUT)
 
 
-async def _bounded_lookup(subject):
-    try:
-        return await asyncio.wait_for(card_lookup(subject), TMDB_LOOKUP_TIMEOUT + 0.5)
-    except Exception as error:
-        logger.warning("Poster lookup skipped (%s)", type(error).__name__)
-        return None
+async def _guarded_lookup(subject):
+    loop = asyncio.get_running_loop()
+    slots = _LOOKUP_SLOTS.get(loop)
+    if slots is None:
+        _LOOKUP_SLOTS.clear()  # a semaphore belongs to one event loop
+        slots = _LOOKUP_SLOTS[loop] = asyncio.Semaphore(TMDB_LOOKUP_CONCURRENCY)
+    async with slots:
+        try:
+            return await card_lookup(subject)
+        except Exception as error:
+            logger.warning("Poster lookup skipped (%s)", type(error).__name__)
+            return None
+
+
+def _start_lookup(subject):
+    """The running lookup for ``subject``, started if needed. It keeps running
+    (and fills the cache) after the request that started it stops waiting."""
+    task = _LOOKUPS.get(subject)
+    if task is None or task.get_loop() is not asyncio.get_running_loop():
+        task = asyncio.ensure_future(_guarded_lookup(subject))
+        _LOOKUPS[subject] = task
+        task.add_done_callback(lambda done, key=subject: _LOOKUPS.pop(key, None)
+                               if _LOOKUPS.get(key) is done else None)
+    return task
+
+
+async def _await_lookups(tasks, timeout):
+    """Results of the lookups that finished within ``timeout`` (others go on)."""
+    if tasks:
+        await asyncio.wait(set(tasks.values()), timeout=timeout)
+    return {subject: task.result() for subject, task in tasks.items()
+            if task.done() and not task.cancelled()}
 
 
 async def cards_for(subjects, stats=None):
-    """Cached cards for every subject; at most N new lookups, concurrently.
+    """Cached cards for every subject; uncached ones are all looked up
+    (bounded concurrency) and the request waits at most TMDB_REQUEST_WAIT.
 
-    ``stats["skipped"]`` counts subjects left for a later request.
+    ``stats["skipped"]`` counts lookups still running, left for a later request.
     """
     known = {}
-    todo = []
+    pending = {}
+    queued_out = 0
     for subject in dict.fromkeys(s for s in subjects if s is not None):
         card = await card_peek(subject)
-        if card is _MISS:
-            todo.append(subject)
-        else:
+        if card is not _MISS:
             known[subject] = card
-    budget = todo[:TMDB_NEW_LOOKUPS_PER_REQUEST]
+        elif subject in _LOOKUPS or len(_LOOKUPS) < TMDB_MAX_QUEUED:
+            pending[subject] = _start_lookup(subject)
+        else:
+            queued_out += 1  # backlog full: a later request asks again
+    done = await _await_lookups(pending, TMDB_REQUEST_WAIT)
+    known.update(done)
     if stats is not None:
-        stats["skipped"] = len(todo) - len(budget)
-    found = await asyncio.gather(*(_bounded_lookup(subject) for subject in budget))
-    known.update(zip(budget, found))
+        stats["skipped"] = len(pending) - len(done) + queued_out
     return [known.get(subject) if subject is not None else None for subject in subjects]
 
 
@@ -780,11 +825,10 @@ async def title(request):
     info = None
     subject = _subject(members)
     if subject is not None:
-        try:
-            card = await asyncio.wait_for(card_lookup(subject), TMDB_LOOKUP_TIMEOUT + 0.5)
-        except Exception as error:
-            logger.warning("Title card lookup skipped (%s)", type(error).__name__)
-            card = None
+        card = await card_peek(subject)
+        if card is _MISS:
+            done = await _await_lookups({subject: _start_lookup(subject)}, TMDB_REQUEST_WAIT)
+            card = done.get(subject)
         if card:
             info = {
                 "title": card.get("title"),

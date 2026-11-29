@@ -168,8 +168,8 @@ async def test_original_title_also_matches(monkeypatch):
     [
         {"results": [LEO, {**LEO, "id": 9}], "total_pages": 1},  # two entries share title + year
         {"results": [{**LEO, "title": "Leo Das", "original_title": "Leo Das"}], "total_pages": 1},
-        {"results": [{**LEO, "release_date": "2022-01-01"}], "total_pages": 1},  # year disagrees
-        {"results": [LEO], "total_pages": 2},  # partial result set
+        {"results": [{**LEO, "release_date": "2021-01-01"}], "total_pages": 1},  # year off by two
+        {"results": [LEO], "total_pages": 4},  # too many pages to check completely
         {"results": [], "total_pages": 0},
     ],
 )
@@ -207,7 +207,7 @@ async def test_lookup_is_cached_including_negatives(monkeypatch):
     _use_session(monkeypatch, empty)
     assert await tmdb.lookup_card("Nothing", "2020") is None
     assert await tmdb.lookup_card("Nothing", "2020") is None
-    assert len(empty.calls) == 1
+    assert len(empty.calls) == 3  # exact year, then the years either side; then cached
 
 
 def _session_data(results, query="leo", **extra):

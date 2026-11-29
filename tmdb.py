@@ -196,13 +196,29 @@ async def release_metadata(parsed, *, confirmed_id=None):
     _cache_set(cache_key, result)
     return result
 
-# ── DM results info card ──────────────────────────────────────────────────
-# One certain match or nothing: the card is only shown when exactly one TMDB
-# entry has the same normalized title (or original title) AND the same year.
-CARD_TTL = 24 * 3600        # matches and confirmed "no certain match"
-CARD_FAIL_TTL = 5 * 60      # outages/timeouts: retry soon, but not per page
-CARD_TIMEOUT = 3.0          # never hold results longer than this
-_CARD_NAMESPACE = "tmdb-card"
+# ── Results info card (DM card and mini app posters) ─────────────────────
+# One certain match or nothing. A TMDB entry is accepted only when its
+# normalized title (or original title) equals the file's title and its year
+# agrees: the exact year first, otherwise one year either side. Two or more
+# such entries are told apart only by the files' language tags (TMDB
+# original_language); anything still ambiguous gives no card.
+CARD_TTL = 24 * 3600        # a certain match
+CARD_MISS_TTL = 6 * 3600    # confirmed "no certain match": new TMDB entries show up the same day
+CARD_FAIL_TTL = 2 * 60      # outages/timeouts: retry soon, but not per page
+CARD_TIMEOUT = 3.0          # never hold DM results longer than this
+CARD_MAX_PAGES = 3          # a search with more pages cannot be checked completely
+# Bump the version to drop every cached entry, misses included, at once.
+_CARD_NAMESPACE = "tmdb-card-v2"
+
+# File language tags -> TMDB original_language codes.
+LANGUAGE_CODES = {
+    "Malayalam": "ml", "Tamil": "ta", "Hindi": "hi",
+    "Telugu": "te", "Kannada": "kn", "English": "en",
+}
+
+# Short site tags in lenticular/tortoise-shell/full-width square brackets ("【CP】").
+_WIDE_TAG_RE = re.compile(r"[【〔［][^】〕］]{0,24}[】〕］]")
+_ANY_BRACKET_RE = re.compile(r"[\[\](){}【】〔〕「」『』《》〈〉［］（）]")
 
 
 def normalize_title(value) -> str:
@@ -212,27 +228,70 @@ def normalize_title(value) -> str:
     return "".join(re.findall(r"[a-z0-9]+", text))
 
 
-async def lookup_card(title, year, kind="movie"):
+def card_search_text(title) -> str:
+    """The title as sent to TMDB search: site tags in wide brackets
+    (``【CP】Chithram``) removed, and words with no Latin letters or digits
+    (a channel name in another script) dropped while a Latin word remains."""
+    raw = str(title or "")
+    text = _WIDE_TAG_RE.sub(" ", raw)
+    if not normalize_title(text):
+        text = raw  # the bracket held the title itself
+    words = _ANY_BRACKET_RE.sub(" ", text).split()
+    latin = [word for word in words if normalize_title(word)]
+    return " ".join(latin)
+
+
+def _card_key(title, year, kind, langs):
+    from database.local_state import stable_cache_key
+
+    codes = ",".join(sorted(set(langs or ())))
+    return stable_cache_key(kind, normalize_title(card_search_text(title)), str(year or ""), codes)
+
+
+def _card_subject_ok(title, year, kind, langs):
+    """Lookups need a title and a 4-digit year; an undated title only with a
+    single known language (it must then be the only same-title entry in it)."""
+    if kind not in ("movie", "tv") or not normalize_title(card_search_text(title)):
+        return False
+    if re.fullmatch(r"\d{4}", str(year or "")):
+        return True
+    return not year and len(set(langs or ())) == 1
+
+
+async def peek_card(title, year, kind="movie", langs=()):
+    """``(True, card_or_None)`` when cached, else ``(False, None)``. No network."""
+    from database.local_state import local_state
+
+    if not _card_subject_ok(title, year, kind, langs):
+        return True, None
+    cached = await local_state.get_json(_CARD_NAMESPACE, _card_key(title, year, kind, langs))
+    return (False, None) if cached is None else (True, cached.get("card"))
+
+
+async def lookup_card(title, year, kind="movie", langs=(), timeout=None):
     """Cached, time-bounded card lookup. Returns a card dict or None; never raises.
 
-    Cost: 0 TMDB calls on a cache hit, otherwise one search plus one details call.
+    ``langs`` are TMDB language codes of the files (``LANGUAGE_CODES``).
+    Cost: 0 TMDB calls on a cache hit, usually one search plus one details call.
     """
-    from database.local_state import local_state, stable_cache_key
+    from database.local_state import local_state
 
-    if kind not in ("movie", "tv") or not normalize_title(title) or not re.fullmatch(r"\d{4}", str(year or "")):
+    if not _card_subject_ok(title, year, kind, langs):
         return None
-    key = stable_cache_key(kind, normalize_title(title), str(year))
+    key = _card_key(title, year, kind, langs)
     cached = await local_state.get_json(_CARD_NAMESPACE, key)
     if cached is not None:
         return cached.get("card")
     try:
-        ok, card = await asyncio.wait_for(_fetch_card(str(title), str(year), kind), CARD_TIMEOUT)
+        ok, card = await asyncio.wait_for(
+            _fetch_card(str(title), str(year or ""), kind, frozenset(langs or ())),
+            CARD_TIMEOUT if timeout is None else timeout,
+        )
     except Exception as error:  # timeout, network, unexpected payload
         logger.warning("TMDB card lookup failed (%s)", type(error).__name__)
         ok, card = False, None
-    await local_state.set_json(
-        _CARD_NAMESPACE, key, {"card": card}, ttl=CARD_TTL if ok else CARD_FAIL_TTL
-    )
+    ttl = CARD_FAIL_TTL if not ok else CARD_TTL if card else CARD_MISS_TTL
+    await local_state.set_json(_CARD_NAMESPACE, key, {"card": card}, ttl=ttl)
     return card
 
 
@@ -247,40 +306,126 @@ async def _card_get(session, path, params=None):
         return await response.json()
 
 
-async def _fetch_card(title, year, kind):
-    """Returns (ok, card). ok=False is a failure (not cached for long)."""
+async def _search_all(session, kind, query, extra):
+    """Every result of one search, or None when it has too many pages to check."""
+    params = {"query": query, "include_adult": "false", **extra}
+    data = await _card_get(session, f"search/{kind}", params)
+    if not data:
+        return []
+    pages = int(data.get("total_pages") or 1)
+    if pages > CARD_MAX_PAGES:
+        return None  # a later page could hide a second same-title entry
+    results = list(data.get("results") or [])
+    for page in range(2, pages + 1):
+        more = await _card_get(session, f"search/{kind}", {**params, "page": page})
+        results += (more or {}).get("results") or []
+    return results
+
+
+def _kind_keys(kind):
+    if kind == "movie":
+        return "release_date", ("title", "original_title")
+    return "first_air_date", ("name", "original_name")
+
+
+def _item_year(item, kind):
+    value = str(item.get(_kind_keys(kind)[0]) or "")[:4]
+    return int(value) if value.isdigit() else None
+
+
+def pick_card_match(results, want, year, kind, langs, *, need_lang=False):
+    """``("ok", item)``, ``("ambiguous", None)`` or ``("none", None)``.
+
+    ``want`` is the normalized file title, ``year`` a 4-digit string or ""
+    and ``langs`` the files' TMDB language codes. Pure: no network.
+    """
+    _, title_keys = _kind_keys(kind)
+    exact = {}
+    for item in results or []:
+        if item.get("id") is not None and want in {normalize_title(item.get(k)) for k in title_keys}:
+            exact.setdefault(item["id"], item)
+    exact = list(exact.values())
+    if year:
+        target = int(year)
+        tiers = (
+            [item for item in exact if _item_year(item, kind) == target],
+            [item for item in exact if _item_year(item, kind) in (target - 1, target + 1)],
+        )
+    else:
+        tiers, need_lang = (exact,), True
+    for tier in tiers:
+        if not tier:
+            continue
+        same_lang = [item for item in tier if item.get("original_language") in langs]
+        if not need_lang and len(tier) == 1:
+            return "ok", tier[0]
+        if len(same_lang) == 1:
+            return "ok", same_lang[0]
+        return "ambiguous", None
+    return "none", None
+
+
+def _year_searches(kind, year, *, near=True):
+    """Search parameter sets: the exact year, then the years either side."""
+    param = "primary_release_year" if kind == "movie" else "first_air_date_year"
+    if not year:
+        return [[{}]]
+    target = int(year)
+    steps = [[{param: year}]]
+    if near:
+        steps.append([{param: str(target - 1)}, {param: str(target + 1)}])
+    return steps
+
+
+async def _fetch_card(title, year, kind, langs=frozenset()):
+    """Returns (ok, card). ok=False is a failure (not cached for long).
+
+    A file without an SxxEyy marker may still be a series: when the movie
+    search has no same-title entry at all, the TV search is tried, and its
+    match must also be in one of the files' languages.
+    """
     session = await start_tmdb_client()
     if session is None:
         return False, None
-    want = normalize_title(title)
-    year_param = "primary_release_year" if kind == "movie" else "first_air_date_year"
-    data = await _card_get(
-        session, f"search/{kind}", {"query": title, "include_adult": "false", year_param: year}
-    )
-    # A partial result set could hide a second same-title entry.
-    if not data or int(data.get("total_pages") or 1) > 1:
+    query = card_search_text(title)
+    want = normalize_title(query)
+    plans = [(kind, False)]
+    if kind == "movie" and langs:
+        plans.append(("tv", True))
+    match, match_kind = None, kind
+    for search_kind, need_lang in plans:
+        status = "none"
+        for step in _year_searches(search_kind, year, near=not need_lang):
+            results = []
+            for extra in step:
+                found = await _search_all(session, search_kind, query, extra)
+                if found is None:
+                    return True, None  # too broad to be sure
+                results += found
+            status, match = pick_card_match(results, want, year, search_kind, langs, need_lang=need_lang)
+            if status != "none":
+                break
+        if status == "ambiguous":
+            return True, None
+        if status == "ok":
+            match_kind = search_kind
+            break
+    if match is None:
         return True, None
-    date_key = "release_date" if kind == "movie" else "first_air_date"
-    title_keys = ("title", "original_title") if kind == "movie" else ("name", "original_name")
-    matches = [
-        item for item in data.get("results") or []
-        if str(item.get(date_key) or "")[:4] == year
-        and want in {normalize_title(item.get(k)) for k in title_keys}
-    ]
-    if len(matches) != 1:
-        return True, None
-    match = matches[0]
+    kind = match_kind
+    _, title_keys = _kind_keys(kind)
     detail = await _card_get(session, f"{kind}/{int(match['id'])}") or {}
     if kind == "movie":
         runtime = detail.get("runtime")
     else:
         runtime = next(iter(detail.get("episode_run_time") or []), None)
     poster = detail.get("poster_path") or match.get("poster_path")
+    found_year = _item_year(match, kind)
     return True, {
         "id": int(match["id"]),
         "kind": kind,
         "title": detail.get(title_keys[0]) or match.get(title_keys[0]) or title,
-        "year": year,
+        "year": str(found_year) if found_year else year,
         "rating": round(float(detail.get("vote_average") or match.get("vote_average") or 0), 1),
         "genres": [g["name"] for g in detail.get("genres") or [] if g.get("name")][:2],
         "runtime": int(runtime) if runtime else None,

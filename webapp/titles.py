@@ -28,6 +28,9 @@ _SIZE_RE = re.compile(r"\d+(?:\.\d+)?(?:m|mb|g|gb)", re.IGNORECASE)
 _LEADING_JUNK = {"title", "movies"}
 _PART_WORDS = {"part", "parte", "pt", "partie"}
 _PART_FUSED_RE = re.compile(r"(?:part|parte|pt)([1-9])", re.IGNORECASE)
+# Short site tags in lenticular/full-width brackets ("【CP】"), which the
+# bot's display title keeps.
+_WIDE_TAG_RE = re.compile(r"[【〔［][^】〕］]{0,24}[】〕］]")
 MAX_LEADING_TAGS = 3
 # Uploader/channel tags seen in front of titles in the live index (exact
 # upper case), always dropped. Ambiguous ones (DC, MC, CC, BO, TC, MP, SI)
@@ -77,7 +80,10 @@ _CONTRACTION_STEMS = {
 
 def tidy_tokens(title):
     """Unconditional clean-up of a ``_display_title`` result; a token list."""
-    tokens = [t for t in str(title or "").split() if _WORD_RE.search(t)]
+    text = _WIDE_TAG_RE.sub(" ", str(title or ""))  # "【CP】Chithram" -> "Chithram"
+    if not _WORD_RE.search(text):
+        text = str(title or "")
+    tokens = [t for t in text.split() if _WORD_RE.search(t)]
     for _ in range(MAX_LEADING_TAGS):
         if len(tokens) > 1 and _compact(tokens[0]) in KNOWN_TAGS:
             tokens = tokens[1:]

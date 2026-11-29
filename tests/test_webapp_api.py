@@ -330,7 +330,7 @@ async def test_search_rejects_bad_input(body):
         await client.close()
 
 
-async def test_poster_lookups_are_budgeted(monkeypatch, no_tmdb):
+async def test_every_uncached_title_gets_one_lookup(monkeypatch, no_tmdb):
     results = [doc(i, f"Movie Title{i:02d} {1990 + i} Tamil 720p.mkv") for i in range(24)]
     cached = {"Movie Title00": {"poster": "https://image.tmdb.org/t/p/w500/a.jpg", "rating": 7.5}}
 
@@ -343,8 +343,8 @@ async def test_poster_lookups_are_budgeted(monkeypatch, no_tmdb):
         data = await (await post(client, "/api/search", {"query": "movie"})).json()
         first = next(t for t in data["titles"] if t["title"] == "Movie Title00")
         assert first["poster"] == "https://image.tmdb.org/t/p/w342/a.jpg" and first["rating"] == 7.5
-        assert len(no_tmdb) == srv.TMDB_NEW_LOOKUPS_PER_REQUEST
-        assert all(kind == "movie" and year for _, year, kind in no_tmdb)
+        assert len(no_tmdb) == 23 and len(set(no_tmdb)) == 23  # all but the cached one
+        assert all(kind == "movie" and year and langs == ("ta",) for _, year, kind, langs in no_tmdb)
     finally:
         await client.close()
 
@@ -410,13 +410,14 @@ async def test_home_rows_featured_and_cache(monkeypatch, no_tmdb):
         await client.close()
 
 
-async def test_home_lookups_share_one_budget(no_tmdb):
+async def test_home_looks_up_every_shown_title_once(no_tmdb):
     recent = [doc(i, f"Movie Title{i:02d} {1990 + i} Malayalam 720p.mkv") for i in range(30)]
     client = await _client(FakeStore(recent=recent))
     try:
         data = await (await post(client, "/api/home", {})).json()
         assert data["featured"] == []
-        assert len(no_tmdb) == srv.TMDB_NEW_LOOKUPS_PER_REQUEST
+        shown = {t["title"] for row in data["rows"] for t in row["titles"]}
+        assert {subject[0] for subject in no_tmdb} >= shown  # rows included, not only the first N
         assert len(set(no_tmdb)) == len(no_tmdb)
     finally:
         await client.close()
@@ -538,7 +539,7 @@ async def test_title_movie_files_largest_first_with_info(monkeypatch):
         data = await resp.json()
         assert [f["id"] for f in data["files"]] == [str(oid(2)), str(oid(1))]
         assert data["seasons"] == []
-        assert seen == [("KGF Chapter 2", "2022", "movie")]
+        assert seen == [("KGF Chapter 2", "2022", "movie", ("ta",))]
         assert data["info"] == {"title": "K.G.F: Chapter 2", "year": 2022, "kind": "movie", "rating": 8.2,
                                 "genres": ["Action"], "overview": "Rocky rises.",
                                 "poster": "https://image.tmdb.org/t/p/w500/k.jpg", "runtime": 168}

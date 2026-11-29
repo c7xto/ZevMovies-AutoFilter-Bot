@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from database.search_text import normalize_file_name
 from webapp import server as srv
 from webapp import titles
-from test_webapp_api import TOKEN, FakeStore, doc, post
+from test_webapp_api import TOKEN, FakeStore, doc, no_tmdb, post  # noqa: F401  (no_tmdb: autouse, no TMDB network)
 
 INTERSTELLAR = [
     "Interstellar.2014.1080p.BluRay.x264.mkv",
