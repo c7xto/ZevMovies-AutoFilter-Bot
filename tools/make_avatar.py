@@ -1,4 +1,4 @@
-"""Movie Hub profile picture (option G2): gold-rim cinema badge with clapperboard and MH.
+"""ZevMovies profile picture (option G2): gold-rim cinema badge with clapperboard and ZM.
 
 Outputs (in assets/):
   movie_hub_avatar.png           2048x2048 still (rendered at 4096, box-downsampled)
@@ -149,18 +149,18 @@ def glint_pos(t):
 
 
 # ------------------------------------------------------------------ drawing
-def mh(cv, X, Y, cx, cy, u, w, keyline=None):
-    """White M + gold H ligature; optional keyline (gap colour) so lines behind stay clear."""
+def zm(cv, X, Y, cx, cy, u, w, keyline=None):
+    """White Z + gold M; optional keyline (gap colour) so lines behind stay clear."""
     P = lambda x, y: (cx + x * u, cy + y * u)  # noqa: E731
     r = w / 2
-    m = [(P(-2.6, 2), P(-2.6, -2)), (P(-2.6, -2), P(-1.0, 0.6)), (P(-1.0, 0.6), P(0.6, -2))]
-    h = [(P(0.6, -2), P(0.6, 2)), (P(0.6, 0), P(2.6, 0)), (P(2.6, -2), P(2.6, 2))]
+    z = [(P(-3.1, -2), P(-1.0, -2)), (P(-1.0, -2), P(-3.1, 2)), (P(-3.1, 2), P(-1.0, 2))]
+    m = [(P(0.5, 2), P(0.5, -2)), (P(0.5, -2), P(1.8, 0.4)), (P(1.8, 0.4), P(3.1, -2)), (P(3.1, -2), P(3.1, 2))]
+    dz = union(*[seg(X, Y, *a, *b, r) for a, b in z])
     dm = union(*[seg(X, Y, *a, *b, r) for a, b in m])
-    dh = union(*[seg(X, Y, *a, *b, r) for a, b in h])
     if keyline is not None:
-        cv.fill(np.minimum(dm, dh) - 10, keyline)
-    cv.fill(dm, WHITE)
-    cv.fill(dh, GOLD)
+        cv.fill(np.minimum(dz, dm) - 10, keyline)
+    cv.fill(dz, WHITE)
+    cv.fill(dm, GOLD)
 
 
 def gold_at(Yv):
@@ -186,7 +186,7 @@ def icon_main(cv, X, Y, t, aa):
     cv.fill(arm, SLATE)
     aband = np.maximum(-40 - v, v + 4)
     cv.blend(cv.cov(arm) * cv.cov(aband) * stripes(u + 20 - v, 64, aa), (244, 244, 248))
-    mh(cv, X, Y, bx, by + 20, 32, 38)
+    zm(cv, X, Y, bx, by + 20, 32, 38)
 
 
 def pulse(t, t0, w=0.045):
@@ -212,11 +212,11 @@ def icon_database(cv, X, Y, t, aa):
         g = pulse(t, 0.14 + 0.1 * k)
         cv.fill(ring, dim + (hot - dim) * g)
         cv.fill(circ(X, Y, cx + 118, yt + 59 + 72 * k, 7), (40, 96, 64) + (np.array((140, 255, 170)) - (40, 96, 64)) * max(g, 0.25))
-    mh(cv, X, Y, cx, C + 16, 26, 36, keyline=SLATE)
+    zm(cv, X, Y, cx, C + 16, 26, 36, keyline=SLATE)
 
 
 def icon_archive(cv, X, Y, t, aa):
-    """Film reel turning slowly (60 deg per loop) around a fixed MH label."""
+    """Film reel turning slowly (60 deg per loop) around a fixed ZM label."""
     cx, cy, r0 = C, C + 12, 172
     turn = t * math.pi / 3
     holes = union(*[circ(X, Y, cx + 146 * math.cos(turn + k * math.pi / 3 - math.pi / 2),
@@ -226,7 +226,7 @@ def icon_archive(cv, X, Y, t, aa):
     cv.fill(np.maximum(np.abs(circ(X, Y, cx, cy, r0 - 4)) - 2.5, -holes), (176, 150, 230), 0.8)
     cv.fill(circ(X, Y, cx, cy, 116), (44, 38, 60))
     cv.fill(np.abs(circ(X, Y, cx, cy, 116)) - 2, (128, 100, 182))
-    mh(cv, X, Y, cx, cy, 24, 34)
+    zm(cv, X, Y, cx, cy, 24, 34)
 
 
 def icon_logs(cv, X, Y, t, aa):
@@ -239,9 +239,9 @@ def icon_logs(cv, X, Y, t, aa):
     cv.blend(cv.cov(win) * cv.cov(Y - bar_b), (48, 44, 60))
     for i, col in enumerate(((255, 96, 86), (255, 190, 60), (60, 200, 90))):
         cv.fill(circ(X, Y, wx - hw + 28 + 24 * i, wy - hh + 20, 7), col)
-    mh(cv, X, Y, wx - 14, wy - 4, 24, 34)
+    zm(cv, X, Y, wx - 14, wy - 4, 24, 34)
     if (t * SECONDS) % 1 < 0.5:                                        # 1 s blink, on at frame 0
-        cv.fill(rrect(X, Y, wx + 90, wy + 56, 12, 6, 2), GOLD)
+        cv.fill(rrect(X, Y, wx + 108, wy + 56, 12, 6, 2), GOLD)
     y0 = wy + 98
     pts = [(wx - 150, y0), (wx - 32, y0), (wx - 20, y0 - 22), (wx - 6, y0 + 14), (wx + 8, y0 - 10),
            (wx + 18, y0), (wx + 150, y0)]
@@ -280,7 +280,7 @@ def icon_updates(cv, X, Y, t, aa):
     cv.fill(np.abs(circ(bx, by, C, C - 166, 17)) - 7, gold_at(by + 180))  # hanging loop
     cv.fill(bell(bx, by), SLATE)
     cv.fill(rrect(bx, by, C, C + 102, 166, 18, 16), gold_at(by + 60))    # lip
-    mh(cv, bx, by, C, C + 14, 25, 34)
+    zm(cv, bx, by, C, C + 14, 25, 34)
     for sx, sy, s, ph in ((C + 172, C - 128, 30, 0.0), (C - 180, C - 96, 22, 0.33), (C + 186, C + 20, 16, 0.66)):
         k = 0.8 + 0.25 * math.sin(2 * math.pi * (2 * t + ph))
         cv.fill(star4(X, Y, sx, sy, s * k), (255, 242, 196))
