@@ -135,8 +135,8 @@ You need Python 3.13, Git, and about 15 minutes.
 **5. Download and install.**
 
 ```bash
-git clone https://github.com/c7xto/Zev-Movies-AutoFilter-Bot.git
-cd Zev-Movies-AutoFilter-Bot
+git clone https://github.com/c7xto/ZevMovies-AutoFilter-Bot.git
+cd ZevMovies-AutoFilter-Bot
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -229,8 +229,8 @@ Wants=network-online.target
 
 [Service]
 User=moviehub
-WorkingDirectory=/home/moviehub/Zev-Movies-AutoFilter-Bot
-ExecStart=/home/moviehub/Zev-Movies-AutoFilter-Bot/.venv/bin/python run.py
+WorkingDirectory=/home/moviehub/ZevMovies-AutoFilter-Bot
+ExecStart=/home/moviehub/ZevMovies-AutoFilter-Bot/.venv/bin/python run.py
 Restart=always
 KillSignal=SIGTERM
 TimeoutStopSec=60

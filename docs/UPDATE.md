@@ -101,7 +101,7 @@ remote, or an older private checkout).
 2. **Back up** `.env`, the `runtime/` folder (it holds the Telegram session file) and any
    local code changes you want to keep.
 3. **Get the public code**, either:
-   - re-clone: `git clone <public repo url> Zev-Movies-AutoFilter-Bot`, then copy your `.env`
+   - re-clone: `git clone <public repo url> ZevMovies-AutoFilter-Bot`, then copy your `.env`
      and `runtime/` (session files) into the new folder; or
    - convert the existing git checkout once, after the backup:
      `git remote add origin <public repo url>` (or `git remote set-url origin <url>`),
