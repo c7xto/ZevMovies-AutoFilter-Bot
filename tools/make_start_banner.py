@@ -1,8 +1,8 @@
-"""Generate the animated /start banner for Movie Hub as hand-drawn-style pixel art.
+"""Generate the animated /start banner for ZevMovies as hand-drawn-style pixel art.
 
 Scene: a little drive-in cinema at night beside a koi pond. Dithered night sky with
 twinkling stars and a moon, a projector beam with drifting dust from the ticket booth,
-a bulb-lit screen showing the MOVIE HUB wordmark, parked cars, paper lanterns, a stone
+a bulb-lit screen showing the ZEVMOVIES wordmark, parked cars, paper lanterns, a stone
 lantern, lily pads, two koi swimming laps, ripples, swaying reeds and fireflies.
 
 Everything is drawn at 320x160 and upscaled x4 (nearest) so pixels stay crisp.
@@ -475,10 +475,10 @@ def build_front():
 def build_title():
     img = keyed()
     cx = (IX0 + IX1 + 1) // 2
-    mv, hb = text_bitmap("MOVIE", 3, 1), text_bitmap("HUB", 3, 1)
-    total = mv.shape[1] + 12 + hb.shape[1]
+    mv, hb = text_bitmap("ZEV", 3, 1), text_bitmap("MOVIES", 3, 1)
+    total = mv.shape[1] + 4 + hb.shape[1]
     x0, y0 = cx - total // 2, 31
-    white, gold = place(mv, x0, y0), place(hb, x0 + mv.shape[1] + 12, y0)
+    white, gold = place(mv, x0, y0), place(hb, x0 + mv.shape[1] + 4, y0)
     allm = white | gold
     big = dil(allm, True)
     img[sh(big, 1, 1) & ~big] = (8, 5, 14)
