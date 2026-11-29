@@ -808,10 +808,17 @@ async def title(request):
     if not query or len(words.split()) > TITLE_KEY_MAX_WORDS:
         return _bad()
     data = await _results(request.app, query)
+    entries = list(data["entries"])
+    if year:
+        # Yearless copies merged into this dated title are not found by a
+        # "<name> <year>" search, so add the words-only results too.
+        seen = {str(e["doc"].get("_id")) for e in entries}
+        extra = await _results(request.app, " ".join(words.split()))
+        entries += [e for e in extra["entries"] if str(e["doc"].get("_id")) not in seen]
     # A key made from a smaller result set (home rows) may have been merged
     # into a shorter title here ("PM Interstellar" -> "Interstellar").
-    keys = {key} | {e["key"] for e in data["entries"] if e["own_key"] == key}
-    members = [e for e in data["entries"] if e["key"] in keys]
+    keys = {key} | {e["key"] for e in entries if e["own_key"] == key}
+    members = [e for e in entries if e["key"] in keys]
     if not members:
         return _bad("not_found", 404)
 

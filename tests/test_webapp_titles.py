@@ -325,3 +325,25 @@ async def test_server_start_warms_up_and_prefetches_home_without_blocking(monkey
         assert [(t["key"], t["title"], t["count"]) for t in row["titles"]] == [("m:leo|2023", "Leo", 2)]
     finally:
         await client.close()
+
+
+class _AllWordsStore(FakeStore):
+    """Search like the real one: every query word must be in the file name."""
+
+    async def search(self, query):
+        self.queries.append(query)
+        words = query.lower().split()
+        hits = [d for d in self.results if all(w in d["file_name"].lower() for w in words)]
+        return {"results": hits, "capped": False}
+
+
+async def test_dated_title_lists_the_yearless_copies_merged_into_it():
+    store = _AllWordsStore(results=[doc(1, "Kestrel 720p.mkv"), doc(2, "Kestrel 2023 Tamil 1080p.mkv")])
+    client = TestClient(TestServer(srv.create_app(TOKEN, store)))
+    await client.start_server()
+    try:
+        response = await post(client, "/api/title", {"key": "m:kestrel|2023"})
+        assert response.status == 200
+        assert len((await response.json())["files"]) == 2
+    finally:
+        await client.close()
