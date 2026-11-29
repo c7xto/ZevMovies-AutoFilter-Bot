@@ -1,200 +1,404 @@
-<div align="center">
+<p align="center">
+  <img src="assets/movie_hub_start_preview.gif" width="100%" alt="Movie Hub pixel-art banner: a drive-in cinema beside a koi pond at night">
+</p>
 
-# 🎬 Movie Hub Auto-Filter Bot
+<h1 align="center">🎬 Movie Hub Auto-Filter Bot</h1>
 
-A fast, self-hosted Telegram movie and series auto-filter bot with a built-in mini app.
+<p align="center">
+  <b>A self-hosted Telegram movie and series search bot with its own mini app.</b><br>
+  Index your storage channel once, and users find any file by name in seconds.
+</p>
 
-**Kurigram · PyMongo Async · MongoDB (multi-cluster) · TMDB · aiohttp mini app · Docker**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Python-3.13%2B-3776AB?logo=python&logoColor=white" alt="Python 3.13+">
+  <img src="https://img.shields.io/badge/Kurigram-Pyrogram-2CA5E0?logo=telegram&logoColor=white" alt="Kurigram / Pyrogram">
+  <img src="https://img.shields.io/badge/MongoDB-Atlas_free_tier-47A248?logo=mongodb&logoColor=white" alt="MongoDB Atlas free tier">
+  <img src="https://img.shields.io/badge/Telegram-Mini_App-26A5E4?logo=telegram&logoColor=white" alt="Telegram Mini App">
+  <img src="https://img.shields.io/badge/updates-self--updating-orange.svg" alt="Self-updating">
+</p>
 
-</div>
+<p align="center">
+  <a href="#-quick-start">Quick start</a> ·
+  <a href="#-features">Features</a> ·
+  <a href="#-screenshots">Screenshots</a> ·
+  <a href="#%EF%B8%8F-deploy">Deploy</a> ·
+  <a href="#-admin-commands">Commands</a> ·
+  <a href="#-faq">FAQ</a>
+</p>
 
-Run your own copy: index the files in your Telegram storage channel, and users
-search them by name in private chat, in groups, or in a Telegram mini app. The
-bot sends the file straight into the chat. Everything private (tokens, database
-URIs, channel IDs, links) lives in your own `.env` and database, never in the code.
+---
 
-## Features
+## 🍿 What is Movie Hub?
 
-- **Search** across up to five MongoDB clusters (free Atlas M0 clusters work), with
-  title, language and quality terms such as `Leo Malayalam 1080p`, typo
-  correction and series grouping by season and episode.
-- **Mini app**: a Telegram Web App with posters, a home screen of new titles
-  per language, title pages with every file, and one-tap "send to chat".
-- **Delivery** of cached Telegram files in private chat, with durable auto-delete.
-- **Groups**: search in a group, get the file in private chat.
-- **Indexing** in real time from your storage channels, or with the resumable
-  bulk indexer (live speed, ETA and counters).
-- **Automatic Library**: new uploads are indexed automatically and announced
-  once per movie or series season in your New Releases channel
-  (see [docs/AUTOMATIC_LIBRARY.md](docs/AUTOMATIC_LIBRARY.md)).
-- **Access gates**: required-subscription and join-request channels, with a
-  verification cache and grace window.
-- **Requests**: users request missing titles and are told when they arrive.
-- **Control Center** (`/admin`): files, groups, channels, gates, broadcasts,
-  analytics, health checks, duplicate scans and config backup/restore, all in Telegram.
-- **Broadcasts** with pause, resume, safe stop and restart-safe checkpoints.
-- **Self-update** with `/update` from your Git repository.
-- Interface in English and Malayalam; the bot name is configurable (`BOT_NAME`).
+Movie Hub is an **auto-filter bot**: you upload movies and series to a private Telegram
+channel, the bot indexes them into MongoDB, and anyone can search by title in a private
+chat, a group or a Telegram mini app. The bot sends the file straight into the chat.
 
-## Requirements
+It runs on free tiers (MongoDB Atlas M0, optional TMDB key), updates itself from Git with
+`/update`, and keeps every private value (tokens, database URIs, channel IDs) in your own
+`.env` and database, never in the code.
 
-- Python 3.13 (3.12+ should work)
-- A Telegram bot token from [@BotFather](https://t.me/BotFather)
-- `API_ID` and `API_HASH` from [my.telegram.org](https://my.telegram.org)
-- At least one MongoDB database ([MongoDB Atlas](https://www.mongodb.com/atlas) free tier is fine)
-- Optional: a [TMDB](https://www.themoviedb.org/settings/api) API key for posters and descriptions
-- Optional: [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for the mini app tunnel
+## ✨ Features
 
-## Setup
+<table>
+<tr>
+<td width="50%" valign="top">
 
-### 1. Telegram
+**🔎 Search**
+- Typo-tolerant title search
+- Series grouped by season and episode (`S01E05`)
+- Language and quality filters, e.g. `Leo Malayalam 1080p`
+- Up to 1,000 matches per search, paged
+- Works in private chat and in groups
 
-1. Open [@BotFather](https://t.me/BotFather), send `/newbot` and keep the **bot token**.
-2. Log in at [my.telegram.org](https://my.telegram.org) → **API development tools** and
-   create an app. Keep the **API ID** and **API hash**.
-3. Find your numeric user ID (for example with [@userinfobot](https://t.me/userinfobot));
-   this is `ADMIN_ID`.
-4. Create a private **storage channel** for your files and a **log channel**, and add the
-   bot as an administrator to both. Channel IDs look like `-1001234567890`.
+</td>
+<td width="50%" valign="top">
 
-### 2. MongoDB Atlas (free)
+**📦 Delivery**
+- Auto-delete timer, then a **📥 GET FILE** button to get it again
+- Send all episodes of a season in one tap
+- Force-join gates; with request-to-join channels the file is sent as soon as the join request arrives
+- Missing title? `/request` it and get told when it lands
 
-1. Create a free **M0** cluster at [cloud.mongodb.com](https://cloud.mongodb.com).
-2. **Database Access** → add a database user with a strong password.
-3. **Network Access** → allow your server's IP (or `0.0.0.0/0` if your host has no fixed IP).
-4. **Connect → Drivers** → copy the `mongodb+srv://...` connection string into `DATABASE_URI`.
-5. Need more space? Create more free clusters (each one is a separate Atlas project) and
-   add them as `DATABASE_URI_2` … `DATABASE_URI_5`. Optionally use one more for
-   `OPERATIONS_DATABASE_URI` so settings and users never compete with movie storage.
+</td>
+</tr>
+<tr>
+<td valign="top">
 
-### 3. TMDB (optional)
+**📱 Mini App**
+- Home screen with poster rows per language
+- Search with language and quality chips
+- Title pages listing every file
+- Tick the files you want and send them to the chat
 
-Create an account at [themoviedb.org](https://www.themoviedb.org), open
-**Settings → API**, and copy either the API Read Access Token (`TMDB_BEARER_TOKEN`)
-or the v3 API key (`TMDB_API_KEY`).
+</td>
+<td valign="top">
 
-This product uses the TMDB API but is not endorsed or certified by TMDB.
+**📚 Library**
+- Up to 5 MongoDB clusters; new files go to the first with space
+- Live indexing of your storage channels
+- Resumable bulk indexer with speed, ETA and counters
+- Duplicate-safe file registry and re-indexing
 
-### 4. Configure
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**📰 Release posts**
+- One post per movie or series season in your New Releases channel
+- TMDB posters, ratings and descriptions
+- **🎬 DOWNLOAD NOW** button deep-links into the bot
+- Review queue for unclear matches ([details](docs/AUTOMATIC_LIBRARY.md))
+
+</td>
+<td valign="top">
+
+**🛠 Admin**
+- `/admin` Control Center, all inside Telegram
+- Broadcasts with pause, resume and restart-safe checkpoints
+- Weekly summary, health and channel checks, config backup
+- `/update` from Git with automatic rollback
+
+</td>
+</tr>
+</table>
+
+Interface in English and Malayalam. The bot name is configurable with `BOT_NAME`.
+
+## 📸 Screenshots
+
+<table>
+<tr>
+<td align="center" width="25%"><img src="docs/images/01-home-dark.png" alt="Mini app home screen with poster rows"><br><sub><b>Home</b>: new titles per language</sub></td>
+<td align="center" width="25%"><img src="docs/images/02-search-chips-dark.png" alt="Mini app search with language and quality chips"><br><sub><b>Search</b>: language and quality chips</sub></td>
+<td align="center" width="25%"><img src="docs/images/03-title-selection-dark.png" alt="Mini app title page with files ticked for sending"><br><sub><b>Title</b>: tick files, then send</sub></td>
+<td align="center" width="25%"><img src="docs/images/04-title-series-light.png" alt="Mini app series page in light theme"><br><sub><b>Series</b>: light theme</sub></td>
+</tr>
+</table>
+
+<sub>Screenshots use demo data.</sub>
+
+## 🚀 Quick start
+
+You need Python 3.13, Git, and about 15 minutes.
+
+**1. Create the bot.** Open [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the **bot token**.
+
+**2. Get your API keys.** Log in at [my.telegram.org](https://my.telegram.org) → **API development tools**, create an app, and copy **API ID** and **API hash**.
+
+**3. Create a free database.** At [mongodb.com/atlas](https://www.mongodb.com/atlas) create an **M0 (free)** cluster, add a database user, and under **Network Access** allow your server's IP (or `0.0.0.0/0`). Copy the `mongodb+srv://...` string from **Connect → Drivers**. Want more space? Repeat for up to 4 more clusters.
+
+**4. (Optional) TMDB.** For posters, copy the API Read Access Token or v3 key from [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api).
+
+**5. Download and install.**
 
 ```bash
-git clone https://github.com/your-name/MovieHub-AutoFilter-Bot.git
+git clone https://github.com/c7xto/MovieHub-AutoFilter-Bot.git
 cd MovieHub-AutoFilter-Bot
 python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .venv\Scripts\Activate.ps1
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env      # Windows: copy .env.example .env
 ```
 
-Edit `.env`. Required: `API_ID`, `API_HASH`, `BOT_TOKEN`, `ADMIN_ID`, `DATABASE_URI`.
-Every variable is explained in [.env.example](.env.example).
+**6. Configure.** Copy the example file (Windows: `copy .env.example .env`) and fill in these lines:
 
-### 5. Run
+```bash
+cp .env.example .env
+```
+
+```ini
+API_ID=1234567
+API_HASH=your_api_hash
+BOT_TOKEN=123456:your-bot-token
+ADMIN_ID=111111111                     # your numeric Telegram user ID
+DATABASE_URI=mongodb+srv://<user>:<password>@<cluster-host>/
+DATABASE_CHANNEL_ID=-1001234567890     # your storage channel
+```
+
+The first five are required; the bot stops at startup with a clear error if one is missing.
+
+**7. Add the bot to your channel.** Make the bot an **administrator** of your private storage channel.
+
+**8. Start it.**
 
 ```bash
 python run.py
 ```
 
-`run.py` starts the bot, restarts it if it exits, and rolls back a failed
-`/update` (details and settings: [docs/UPDATE.md](docs/UPDATE.md)). (`python bot.py` runs the bot once, without the supervisor.) The bot
-stops at startup with a clear error if a required setting or the primary
-database is missing.
+**9. Try it.** Send `/start` to your bot. To index files already in the channel, forward any message from it to the bot. New uploads are indexed automatically. Then search for a title.
 
-### 6. First steps in Telegram
+> [!TIP]
+> Open `/admin` to set the log channel, force-join channels, the New Releases channel and the home-screen image.
 
-1. Send `/admin` to the bot and open **System → Telegram Channels**: set the log
-   channel and add your storage channel as a source.
-2. Forward a message from the storage channel to the bot to start a bulk index.
-3. Optionally set required-subscription channels, the New Releases channel and the
-   request group, and upload a home-screen image or video (Catbox or any direct link).
-4. Search for a title in private chat to test.
+<details>
+<summary><b>⚙️ All settings (<code>.env</code>)</b></summary>
 
-If you upgrade an older database, run `python tools/rebuild_registry.py` (dry run,
-then `--apply`) and `python tools/migrate_search_tokens.py --apply` once.
+<br>
 
-## Mini app
+| Variable | Required | What it does |
+|---|:---:|---|
+| `API_ID`, `API_HASH` | ✅ | Telegram API credentials from my.telegram.org |
+| `BOT_TOKEN` | ✅ | Bot token from @BotFather |
+| `ADMIN_ID` | ✅ | Comma-separated numeric user IDs allowed to use admin commands |
+| `BOT_NAME` | | Name shown in messages and buttons (default `Movie Hub`) |
+| `SESSION_WORKDIR` | | Folder for session, lock and readiness files (default `runtime`) |
+| `DATABASE_URI` | ✅ | Primary MongoDB movie cluster |
+| `DATABASE_URI_2` … `_5` | | Extra movie clusters; new files go to the first with free space |
+| `OPERATIONS_DATABASE_URI` | | Separate database for settings, users and registry (default: `DATABASE_URI`) |
+| `DB_NAME_PREFIX` | | Database name prefix (default `MovieHub`). Set once; changing it later means new, empty databases |
+| `MONGODB_TLS_CA_FILE` | | Custom CA bundle for MongoDB TLS |
+| `ALLOW_INSECURE_MONGODB_FOR_DEVELOPMENT` | | Development only; never enable against real data |
+| `MOVIE_MONGO_SELECTION_TIMEOUT_MS`, `MOVIE_MONGO_SOCKET_TIMEOUT_MS`, `SHARD_OPERATION_TIMEOUT_SECONDS`, `MAX_SEARCH_CATALOG_TITLES`, `SEARCH_CONCURRENCY_PER_PROCESS` | | Database and search tuning (defaults in `.env.example`) |
+| `LOG_CHANNEL_ID` | | System log channel (also settable in `/admin`) |
+| `REQUEST_CHANNEL_ID` | | Where `/request` tickets go |
+| `DATABASE_CHANNEL_ID` | | Storage channel indexed live |
+| `UPDATE_CHANNEL`, `UPDATE_CHANNEL_LINK` | | New Releases channel ID and its join link |
+| `MAIN_GROUP_LINK` | | Group opened by the Request Group button |
+| `MAIN_CHANNEL_LINK` | | Channel button under every delivered file (empty = no button) |
+| `TMDB_BEARER_TOKEN` / `TMDB_API_KEY` | | TMDB access for posters and descriptions; the token wins if both are set |
+| `CLOUDFLARED_PATH` | | Path to `cloudflared` if it is not on your `PATH` |
+| `UPDATE_REPO`, `UPDATE_BRANCH`, `UPDATE_REMOTE` | | Where `/update` pulls from (defaults: existing remote, `main`, `origin`) |
+| `UPDATE_TOKEN` | | Read-only token, only for a private repo |
+| `UPDATE_RUN_TESTS`, `UPDATE_TEST_TIMEOUT` | | Also run the test suite during the update self-check |
+| `UPDATE_READY_TIMEOUT` | | Seconds the updated bot gets to become ready before rollback (default `300`) |
+| `WEBAPP_ENABLED` | | `true` = `run.py` also runs the mini app server |
+| `WEBAPP_TUNNEL` | | `quick` = `run.py` also runs a Cloudflare quick tunnel |
+| `RUN_BACKOFF_CAP`, `RUN_STOP_TIMEOUT`, `RUN_LOG_MAX_BYTES`, `RUN_LOG_BACKUPS` | | Restart backoff, stop timeout and log rotation for `run.py` |
+| `BOT_IMAGE` | | Image tag for `docker-compose.yml` (default `moviehub-bot:local`) |
 
-The mini app is an aiohttp server (`webapp/`) that only reads the movie
-databases and verifies Telegram `initData` on every API call.
+Every variable is also commented in [.env.example](.env.example).
 
-```bash
-python -m webapp.server        # serves on 127.0.0.1:8080
-python -m webapp.run_tunnel    # Cloudflare quick tunnel to that port
+</details>
+
+## ☁️ Deploy
+
+Use `python run.py` as the start command everywhere. It restarts crashed processes, writes
+logs to `runtime/`, and is required for `/update`. Deploy from a **git clone** so `/update` works.
+
+### 🖥 VPS (Ubuntu / Debian)
+
+Clone and configure as in the quick start, then create `/etc/systemd/system/moviehub.service`:
+
+```ini
+[Unit]
+Description=Movie Hub bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=moviehub
+WorkingDirectory=/home/moviehub/MovieHub-AutoFilter-Bot
+ExecStart=/home/moviehub/MovieHub-AutoFilter-Bot/.venv/bin/python run.py
+Restart=always
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-The tunnel script starts `cloudflared` (set `CLOUDFLARED_PATH` if it is not on
-your `PATH`), saves the public `https://` URL in the bot's settings, and the bot
-points its menu button and 🎬 Movies button at it. When the tunnel stops, the
-buttons are removed again. Quick-tunnel URLs change on every start; for a fixed
-address use a named Cloudflare tunnel or any HTTPS reverse proxy to port 8080.
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now moviehub
+journalctl -u moviehub -f
+```
 
-## Deploy
+### 🐳 Docker
 
-- **VPS (Ubuntu, Debian, …)**: install Python 3.13, clone, create `.env`, then run
-  `python run.py` under `systemd`, `tmux` or `screen`. Run the mini app server and
-  tunnel as two more services if you want the mini app. Docker also works:
-  `docker compose up -d --build` (see `docker-compose.yml`).
-- **OptikLink (Pterodactyl Python egg)**: upload the repository (or set the Git repo
-  in the startup tab), put your values in `.env` or the panel's variables, set the
-  start command / startup file to `run.py`, and make sure `requirements.txt` is installed.
-- **Koyeb**: create a **Worker** service from your GitHub fork (the bot needs no
-  public port), use the Dockerfile or the Python buildpack with run command
-  `python run.py`, and add every `.env` variable as a Koyeb secret/environment variable.
+```bash
+cp .env.example .env      # fill it in
+docker compose up -d --build
+docker compose logs -f
+```
 
-Never commit `.env`, `*.session` files or the `runtime/` folder.
+The image runs `python run.py` as a non-root user, with a built-in health check.
+It does not include `cloudflared`, so the mini app tunnel needs a custom image.
 
-## Commands
+### 🦖 Panel hosts (OptikLink, Pterodactyl)
 
-| Command | Who | Purpose |
+Use a Python egg: set the Git repo (or upload the files), put your values in `.env`
+or the panel variables, make sure `requirements.txt` is installed, and set the start
+command to `python run.py`.
+
+### 🚢 Koyeb
+
+Create a **Worker** service from your fork (the bot needs no public port), build with
+the Dockerfile, and add each `.env` value as an environment variable or secret.
+For the mini app see below: the server listens on `127.0.0.1:8080` only, so it is
+reached through the tunnel, not through a Koyeb public URL.
+
+### 📱 Mini app
+
+The mini app (`webapp/`) is a small aiohttp server that reads the movie databases and
+checks Telegram's signed `initData` on every request. To turn it on:
+
+```ini
+WEBAPP_ENABLED=true
+WEBAPP_TUNNEL=quick
+```
+
+`run.py` then starts the server and a [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/)
+(install [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+first). The tunnel saves its public `https://` URL in the bot's settings, and the bot points
+its menu button and 🎬 Movies button at it. Quick-tunnel URLs change on every start; the
+buttons follow automatically and are removed while the tunnel is down.
+
+## 🔄 Updating
+
+- Send `/update` in a private chat: it shows the new commits and whether requirements changed.
+- Tap **✅ Update**: the bot pulls exactly that commit, reinstalls requirements if needed, and runs a self-check (compile and import every module) before restarting.
+- If the new version is not ready within `UPDATE_READY_TIMEOUT` seconds, `run.py` rolls back to the previous commit and tells the admins why.
+- `/update rollback` goes back to the commit before the last update.
+
+Full details: [docs/UPDATE.md](docs/UPDATE.md).
+
+## 🛠 Admin commands
+
+| Command | Who | What it does |
 |---|---|---|
 | `/start` | Everyone | Open the home screen |
 | `/help` | Everyone | How to search |
 | `/request <title>` | Everyone | Request a missing title |
-| `/admin` | Admin | Open the Control Center |
+| `/admin` | Admin | Open the Control Center (library, appearance, access gates, preferences, health) |
 | `/stats` | Admin | Quick statistics |
-| `/update` | Admin | Show new commits on the update branch and update the bot |
-| `/broadcast` | Admin | Preview and send a broadcast (reply to a message) |
-| `/broadcast_status` | Admin | Pause, resume or stop broadcasts |
 | `/filesearch <query>` | Admin | Find and manage indexed files |
-| `/ban <user_id>` / `/unban <user_id>` | Admin | Block or unblock a user |
+| `/broadcast` | Admin | Reply to a message to preview and send a broadcast |
+| `/broadcast_status` | Admin | Pause, resume or stop broadcasts |
 | `/weekly` | Admin | Weekly summary |
-| `/release_match`, `/release_link`, `/release_retry`, `/release_preview` | Admin | Automatic Library review tools |
+| `/update` | Admin | Update from Git (`/update rollback` to undo) |
+| `/ban <user_id>`, `/unban <user_id>` | Admin | Block or unblock a user |
+| `/release_match`, `/release_link`, `/release_retry`, `/release_preview` | Admin | Review tools for release posts |
 | `/reset_index_progress [channel_id]` | Admin | Clear saved bulk-index progress before re-indexing |
 | `/reset_db`, `/confirm_reset` | Admin | Wipe all files, users and bans (asks for confirmation) |
 | `/cancel` | Admin | Cancel the current admin input |
 
-## FAQ
+## 🧭 How it works
 
-**The bot does not answer.** Check the console: a missing variable or an
-unreachable `DATABASE_URI` stops startup with a message. On Atlas, check
-Network Access allows your server's IP.
+```mermaid
+flowchart LR
+    A[📁 Storage channel] -->|new upload or bulk index| B[⚙️ Indexer]
+    B --> C[(MongoDB clusters 1-5)]
+    B --> D[(Registry and settings)]
+    B -->|new movie or season| E[📰 New Releases post]
+    U[👤 User] -->|title search| F[🔎 Search]
+    M[📱 Mini app] --> F
+    F --> C
+    F -->|file| G[💬 User's chat]
+```
 
-**Search finds nothing.** The bot only knows files it has indexed. Add the
-storage channel as a source in `/admin` and forward a message from it to start
-a bulk index; make sure the bot is an admin in that channel.
+Files stay in Telegram; MongoDB stores only file references and metadata, so a free
+512 MB cluster holds a large library.
 
-**A cluster is full.** Free Atlas clusters hold 512 MB. Add another cluster as
-`DATABASE_URI_2` (up to `_5`) and restart; new files go to clusters with space.
+## ❓ FAQ
 
-**Can I rename the bot?** Set `BOT_NAME` in `.env`. Use `DB_NAME_PREFIX` only on a
-fresh install: changing it later points the bot at new, empty databases.
+<details>
+<summary><b>Is the free MongoDB tier enough?</b></summary>
 
-**Posters are missing.** Set `TMDB_BEARER_TOKEN` or `TMDB_API_KEY`.
+Each free M0 cluster holds 512 MB of data, and Atlas allows one free cluster per project.
+Create clusters in separate projects and add them as `DATABASE_URI_2` … `DATABASE_URI_5`.
+</details>
 
-**Is it legal?** Only index and share media you have the right to distribute,
-and follow Telegram's and your host's terms.
+<details>
+<summary><b>How do I add a cluster later?</b></summary>
 
-## Development
+Add the connection string as the next `DATABASE_URI_N` in `.env` and restart. New files go
+to the first cluster with free space; existing files stay where they are.
+</details>
+
+<details>
+<summary><b>How do I make users join my channel first?</b></summary>
+
+Make the bot an admin of that channel, then add it in `/admin` → **Users, Groups & Access**
+→ **Access Gates**. For request-to-join channels the bot sends the file as soon as the user's
+join request arrives; it never approves requests itself.
+</details>
+
+<details>
+<summary><b>The mini app URL keeps changing. Is that a problem?</b></summary>
+
+No. Quick-tunnel URLs change on every start, and the bot updates its buttons with the new
+URL each time.
+</details>
+
+<details>
+<summary><b>How do I back up?</b></summary>
+
+`/admin` → **Preferences & Backup** → **Export Backup** saves your bot settings, and
+**Restore Backup** loads them. For the file index itself use `mongodump` on each cluster
+(free M0 clusters do not include Atlas cloud backups). Keep a copy of `.env` too.
+</details>
+
+<details>
+<summary><b>Search finds nothing.</b></summary>
+
+The bot only knows files it has indexed. Check that it is an admin of the storage channel,
+then forward a message from that channel to the bot to start a bulk index.
+</details>
+
+<details>
+<summary><b>How do I update?</b></summary>
+
+Send `/update` to the bot (it must run under `python run.py` from a git clone). On a
+manual install, `git pull`, `pip install -r requirements.txt` and restart also work.
+</details>
+
+## 🤝 Contributing
+
+Pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) and run the checks first:
 
 ```bash
 pip install -r requirements-dev.txt
-python tools/quality.py --skip-install   # compile, Ruff, full test suite, dependency audit
-python tools/secret_scan.py              # check for secrets before you push
+python tools/quality.py --skip-install   # compile, Ruff, tests, dependency audit
+python tools/secret_scan.py              # no secrets before you push
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+## 📜 License
 
-## License
+Released under the [MIT License](LICENSE).
 
-[MIT](LICENSE)
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+**Responsible use:** operators are responsible for the content they index and share.
+Only distribute media you have the right to distribute, and respect copyright and
+Telegram's terms of service.
