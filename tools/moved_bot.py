@@ -78,9 +78,8 @@ BLOCKED_ERRORS = (
 ANNOUNCEMENT = (
     "📢 <b>{brand} is moving to a new bot!</b>\n\n"
     "@{old} will shut down soon. Our new home is <b>{name}</b> 👉 @{new}\n\n"
-    "✅ Same movies and series, same search, new look\n"
-    "👉 Open @{new}, tap <b>Start</b>, then send any movie name.\n\n"
-    "👥 <b>Group admins:</b> please add @{new} to your group as admin, so searches keep working."
+    "✅ Same movies and series, same search, new look\n\n"
+    "👥 <b>Group admins:</b> please add it to your group as admin, so searches keep working."
 )
 
 

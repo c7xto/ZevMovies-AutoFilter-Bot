@@ -128,9 +128,8 @@ async def test_other_bare_payloads_are_still_searched(start_module):
 EXPECTED_TEXT = (
     "📢 <b>Example Hub is moving to a new bot!</b>\n\n"
     "@OldBot will shut down soon. Our new home is <b>Example New Bot</b> 👉 @ExampleNewBot\n\n"
-    "✅ Same movies and series, same search, new look\n"
-    "👉 Open @ExampleNewBot, tap <b>Start</b>, then send any movie name.\n\n"
-    "👥 <b>Group admins:</b> please add @ExampleNewBot to your group as admin, so searches keep working."
+    "✅ Same movies and series, same search, new look\n\n"
+    "👥 <b>Group admins:</b> please add it to your group as admin, so searches keep working."
 )
 NEW = moved.NewBot("ExampleNewBot", "Example New Bot")
 
