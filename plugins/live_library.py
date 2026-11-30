@@ -18,6 +18,8 @@ from plugins.mobile_ui import MobileInlineKeyboardMarkup
 from plugins import ui_text
 from plugins.release_identity import fallback_metadata, parse_release, release_search_title
 from plugins.telegram_retry import INTERACTIVE_RETRY, telegram_call
+from database.file_bot import is_stale_file
+from media_tracks import read_tracks, with_tracks
 from posters import fill_missing, find_details
 from tmdb import release_metadata
 
@@ -249,7 +251,19 @@ def release_destinations(config):
     return [main] + [value for value in dict.fromkeys(mirrors) if value != main]
 
 
-async def resolve_candidate(candidate, persistence, destinations):
+async def file_tracks(client, file):
+    """The stored file's own track list; empty when it cannot be read."""
+    document = None
+    try:
+        document = await db.file_cols[file["shard"]].find_one({"_id": ObjectId(file["movie_id"])})
+    except Exception as error:
+        logger.info("Track list file not found: %s", type(error).__name__)
+    if not document or is_stale_file(document):
+        return {"audio": [], "quality": None}
+    return await read_tracks(client, document["file_id"])
+
+
+async def resolve_candidate(candidate, persistence, destinations, client=None):
     parsed = dict(candidate["parsed"])
     # Durable manual choices take precedence. Auto resolutions are not reused
     # for different filenames until those filenames pass the same strict check.
@@ -278,6 +292,10 @@ async def resolve_candidate(candidate, persistence, destinations):
         return
     if not (metadata.get("poster") and metadata.get("overview")):
         metadata = fill_missing(metadata, await find_details(parsed))
+    if client is not None:
+        # After matching: dubbed audio tracks must not decide which film it is.
+        parsed = with_tracks(candidate["parsed"], await file_tracks(client, candidate["file"]))
+        candidate = {**candidate, "parsed": parsed}
     # The main channel last: attach() finishes the candidate, and it keeps that release.
     for destination in reversed(destinations):
         await persistence.attach(candidate, metadata, destination)
@@ -308,7 +326,8 @@ def release_caption(post, summary):
 
 
 def release_markup(client, post, summary):
-    language = ", ".join(summary["languages"]) or None
+    # Several languages would only narrow the button's title search.
+    language = summary["languages"][0] if len(summary["languages"]) == 1 else None
     url = ui_text.poster_button_url(
         client.me.username,
         post["_id"],
@@ -420,7 +439,7 @@ async def run_release_worker(client):
                 job = await persistence.claim(collection, ["pending"])
                 if job:
                     async with asyncio.timeout(60):
-                        await resolve_candidate(job, persistence, destinations)
+                        await resolve_candidate(job, persistence, destinations, client)
                 job = None
                 if config.get("release_posts_enabled", False):
                     collection = persistence.posts
