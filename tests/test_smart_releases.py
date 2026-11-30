@@ -598,3 +598,28 @@ def test_find_indexed_file_matches_forwarded_copy_by_telegram_identity(monkeypat
     assert (document["_id"], index) == (movie_id, 0)
     query = registry.find_one.call_args.args[0]
     assert {"telegram_identity": "telegram-document:42"} in query["$or"]
+
+
+def test_bracketed_year_still_ends_the_title():
+    parsed = parse_release("Salaam e Ishq (2006) HQ HDRip 720p x264 [Tamil + H].mkv")
+    assert (parsed["title"], parsed["year"]) == ("Salaam e Ishq", "2006")
+    assert parse_release("Salaam e Ishq 2006 HQ HDRip 600MB.mkv")["identity"] == parsed["identity"]
+
+
+@pytest.mark.asyncio
+async def test_film_dated_a_year_off_matches_its_exact_title_only(monkeypatch):
+    rows = {"2007": [{"id": 25869, "title": "Salaam-e-Ishq", "release_date": "2007-01-25"},
+                     {"id": 9, "title": "Salaam e Ishq Returns", "release_date": "2007-05-01"}]}
+
+    def get(url, params=None):
+        if "/search/" not in url:
+            return MetadataResponse({"id": 25869, "title": "Salaam-e-Ishq", "release_date": "2007-01-25"})
+        return MetadataResponse({"results": rows.get(params.get("year"), []), "total_pages": 1})
+
+    tmdb._cache.clear()
+    monkeypatch.setattr(tmdb, "start_tmdb_client", AsyncMock(return_value=SimpleNamespace(get=get)))
+    found = await tmdb.release_metadata(parse_release("Salaam e Ishq 2006 720p.mkv"))
+    assert found and found["id"] == 25869
+    tmdb._cache.clear()  # a longer title is not accepted a year off
+    rows["2007"] = rows["2007"][1:]
+    assert await tmdb.release_metadata(parse_release("Salaam e Ishq 2006 720p.mkv")) is None

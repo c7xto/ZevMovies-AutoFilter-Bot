@@ -166,10 +166,10 @@ async def release_metadata(parsed, *, confirmed_id=None):
     if kind == "tv" and parsed.get("season") is None:
         return None
     if confirmed_id is None:
-        async def search(title):
+        async def search(title, year=parsed.get("year")):
             params = {"query": title, "include_adult": "false"}
-            if kind == "movie" and parsed.get("year"):
-                params["year"] = parsed["year"]
+            if kind == "movie" and year:
+                params["year"] = year
             rows, page, pages = [], 1, 1
             while page <= pages:
                 data = await fetch(f"search/{kind}", {**params, "page": page})
@@ -185,6 +185,14 @@ async def release_metadata(parsed, *, confirmed_id=None):
         variant = spelling_variant(parsed["title"])
         if not match and variant != parsed["title"]:
             match = choose_spelling_variant(parsed, await search(variant))
+        if not match and kind == "movie" and parsed.get("year"):
+            # Files are often dated a year off the release ("Salaam e Ishq 2006"
+            # is a January 2007 film): one year either side, exact title only.
+            for near in (int(parsed["year"]) + 1, int(parsed["year"]) - 1):
+                nearby = {**parsed, "year": str(near)}
+                match = choose_match(nearby, await search(parsed["title"], str(near)), exact_only=True)
+                if match:
+                    break
         if not match:
             return None
         confirmed_id = match["id"]

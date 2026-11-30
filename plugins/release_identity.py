@@ -87,7 +87,7 @@ def parse_release(filename):
     }
 
 
-def choose_match(parsed, results):
+def choose_match(parsed, results, exact_only=False):
     """One certain TMDB row, or None.
 
     Exact normalized titles first; several are told apart only by the file's
@@ -109,7 +109,7 @@ def choose_match(parsed, results):
         }
         if key in names:
             exact.append(row)
-        elif dated_film and len(key.split()) >= 3 and any(n.startswith(key + " ") for n in names):
+        elif not exact_only and dated_film and len(key.split()) >= 3 and any(n.startswith(key + " ") for n in names):
             longer.append(row)
     if len(exact) > 1:
         codes = {LANGUAGE_CODES[lang] for lang in parsed["languages"] if lang in LANGUAGE_CODES}

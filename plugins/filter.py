@@ -284,6 +284,9 @@ def _display_title(filename: str) -> tuple:
     # Uploader/channel junk in front of the title ("MM", "NewRelease",
     # "Hotstar Tamil", "[Channel]") is not part of it.
     name = strip_title_prefix(name, _is_metadata_word)
+    # Keep a bracketed year as a bare year, so it still ends the title:
+    # "Salaam e Ishq (2006) HQ HDRip ... Tamil + H" must not keep that tail.
+    name = _PAREN_YEAR_RE.sub(lambda match: f" {match.group(1)} ", name)
 
     # Strip every complete bracket group (site tags like [TamilMV], the
     # year annotation just captured above, etc.) — replace with a space,
