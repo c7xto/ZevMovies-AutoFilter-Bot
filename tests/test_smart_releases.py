@@ -485,6 +485,7 @@ async def test_mongo_title_without_metadata_is_posted_without_a_poster(mongo_sto
     )
     candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
+    monkeypatch.setattr(live, "find_poster", AsyncMock(return_value=None))
     await live.resolve_candidate(candidate, mongo_store, [-100123])
     assert (await mongo_store.candidates.find_one({}))["state"] == "resolved"
     post = await mongo_store.posts.find_one({})
@@ -500,6 +501,7 @@ async def _resolve(monkeypatch, name):
     persistence = SimpleNamespace(
         candidates=SimpleNamespace(find_one=AsyncMock(return_value=None)), finish=AsyncMock(), attach=AsyncMock())
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
+    monkeypatch.setattr(live, "find_poster", AsyncMock(return_value=None))
     parsed = parse_release(name)
     await live.resolve_candidate({"identity": parsed["identity"], "parsed": parsed}, persistence, [-100123, -100456])
     return persistence
