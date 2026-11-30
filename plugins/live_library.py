@@ -18,7 +18,7 @@ from plugins.mobile_ui import MobileInlineKeyboardMarkup
 from plugins import ui_text
 from plugins.release_identity import fallback_metadata, parse_release, release_search_title
 from plugins.telegram_retry import INTERACTIVE_RETRY, telegram_call
-from posters import find_poster
+from posters import fill_missing, find_details
 from tmdb import release_metadata
 
 logger = logging.getLogger(__name__)
@@ -276,8 +276,8 @@ async def resolve_candidate(candidate, persistence, destinations):
             persistence.candidates, candidate, {"state": "review", "error": "AmbiguousMetadata"}
         )
         return
-    if not metadata.get("poster"):
-        metadata = {**metadata, "poster": await find_poster(parsed)}
+    if not (metadata.get("poster") and metadata.get("overview")):
+        metadata = fill_missing(metadata, await find_details(parsed))
     # The main channel last: attach() finishes the candidate, and it keeps that release.
     for destination in reversed(destinations):
         await persistence.attach(candidate, metadata, destination)
@@ -300,6 +300,7 @@ def release_caption(post, summary):
         summary.get("languages"),
         season=post.get("season"),
         rating=meta.get("rating"),
+        rating_source=meta.get("rating_source"),
         genres=meta.get("genres"),
         qualities=summary.get("qualities"),
         overview=meta.get("overview"),

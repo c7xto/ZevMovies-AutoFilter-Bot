@@ -155,7 +155,7 @@ def render_release(post, summary):
     lines = [f"🎬 <b>{escape(title)}</b>"]
     details = list(meta.get("genres", []))[:3]
     if meta.get("rating"):
-        details.append(f"TMDB: {meta['rating']:.1f}/10")
+        details.append(f"{meta.get('rating_source') or 'TMDB'}: {meta['rating']:.1f}/10")
     if details:
         lines.append(escape(" · ".join(details)))
     if meta.get("overview"):

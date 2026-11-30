@@ -473,7 +473,8 @@ def _trim_text(text: str, budget: int) -> str:
 
 
 def poster_caption(
-    title, year=None, languages=None, *, season=None, rating=None, genres=None, qualities=None, overview=None
+    title, year=None, languages=None, *, season=None, rating=None, rating_source=None, genres=None,
+    qualities=None, overview=None
 ) -> str:
     """New-release post caption (<= 1024 Telegram units). Lines whose data is
     missing are left out; the overview is trimmed to fit."""
@@ -488,7 +489,7 @@ def poster_caption(
         rating = float(rating or 0)
     except (TypeError, ValueError):
         rating = 0
-    meta = ([f"⭐ TMDB {rating:.1f}"] if rating > 0 else []) + (
+    meta = ([f"⭐ {_e(rating_source or 'TMDB')} {rating:.1f}"] if rating > 0 else []) + (
         [f"🎭 {_e(', '.join(genres[:3]))}"] if genres else []
     )
     info = [" · ".join(meta)] if meta else []
