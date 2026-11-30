@@ -11,9 +11,11 @@ from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from database.db import db
 from plugins.access_policy import authorize_user_action, enforce_user_action
 from plugins.callbacks import answer_callback_safely
+from plugins.group_settings import get_group_options, is_group_admin, strip_mention
 from plugins.filter import (
     send_smart_log,
     clean_query,
+    _display_title,
     _file_button_label,
     _build_results_caption,
     _nav_row,
@@ -162,7 +164,9 @@ async def auto_connect_group(client: Client, message: Message):
         )
         await message.reply_text(
             f"🎬 <b>{ui_text.BRAND} is ready</b>\n\n"
-            f"Send a movie or series title in this group to search the library.",
+            f"I stay quiet while you chat. To search, mention me with a title:\n"
+            f"<code>@{client.me.username} Leo 2023</code>\n\n"
+            f"Group admins: /settings",
             reply_markup=keyboard,
             parse_mode=ParseMode.HTML,
         )
@@ -180,6 +184,11 @@ async def group_search(client: Client, message: Message):
     # movie-search pipeline. This also covers /command@other_bot forms that a
     # fixed command exclusion list cannot enumerate safely.
     if (message.text or "").lstrip().startswith("/"):
+        return
+
+    mentioned, raw_query = strip_mention(message.text, client.me.username)
+    options = await get_group_options(message.chat.id)
+    if options["quiet"] and not mentioned:
         return
 
     access = await authorize_user_action(message.from_user.id, "group_search")
@@ -202,8 +211,14 @@ async def group_search(client: Client, message: Message):
             pass
         return
 
-    raw_query = message.text.strip()
     query = clean_query(raw_query)
+    if mentioned and not query:
+        hint = await message.reply_text(
+            f"🔎 Type a title after my name:\n<code>@{client.me.username} Leo 2023</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        await db.schedule_deletion(hint.chat.id, hint.id, 60)
+        return
 
     chat_words = {
         "hi",
@@ -221,7 +236,9 @@ async def group_search(client: Client, message: Message):
         "morning",
         "night",
     }
-    if raw_query.lower() in chat_words or len(raw_query) < 2:
+    if not mentioned and (raw_query.lower() in chat_words or len(raw_query) < 2):
+        if not options["clean_chat"] or await is_group_admin(client, message.chat.id, message.from_user.id):
+            return
         try:
             await message.delete()
             warning = await message.reply_text(
@@ -284,8 +301,19 @@ async def group_search(client: Client, message: Message):
             )
 
         safe_query = re.sub(r"[^a-zA-Z0-9]", "_", query)[:40]
-        markup = InlineKeyboardMarkup(
+        suggestion_rows = [
             [
+                InlineKeyboardButton(
+                    f"💡 {_display_title(title)[0][:40]}",
+                    url=f"https://t.me/{client.me.username}?start=search_"
+                    + re.sub(r"[^a-zA-Z0-9]", "_", title)[:40],
+                )
+            ]
+            for title in await db.get_prefix_suggestions(query, limit=3)
+        ]
+        markup = InlineKeyboardMarkup(
+            suggestion_rows
+            + [
                 [
                     InlineKeyboardButton(
                         "📝 Request This Movie",

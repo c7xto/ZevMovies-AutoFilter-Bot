@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from pyrogram import Client, filters
 from pyrogram import ContinuePropagation, StopPropagation
 from pyrogram.enums import ParseMode
-from pyrogram.errors import MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import Message, InlineKeyboardButton, CallbackQuery
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from database.db import db, AllClustersFullError, normalize_file_name
@@ -171,6 +171,7 @@ async def run_indexer(
     _active_indexes[chat_id] = (progress, status_message)
     await _edit_live_status(chat_id, "running")
     next_ui_update = time.monotonic() + 3.0
+    resume_at = 0.0
 
     def save_with_retry(operation):
         return retry_with_backoff(
@@ -222,6 +223,13 @@ async def run_indexer(
                 logger.warning("Indexer lease renewal failed for channel %s", chat_id)
                 return
 
+            # A long Telegram wait: stay here in short steps, so the lease is
+            # renewed and Pause / Safe stop still work, then read again.
+            waiting = resume_at - time.monotonic()
+            if waiting > 0:
+                await asyncio.sleep(min(30.0, waiting))
+                continue
+
             end_id = min(current_id + batch_size - 1, last_msg_id)
             message_ids = list(range(current_id, end_id + 1))
             batch_files = []
@@ -253,6 +261,11 @@ async def run_indexer(
                         "source_message_id": getattr(msg, "id", None),
                         "indexed_at": time.time(),
                     })
+            except FloodWait as error:
+                seconds = int(getattr(error, "value", 0) or 60) + 5
+                resume_at = time.monotonic() + seconds
+                logger.warning("Indexer waits %ss for Telegram channel=%s", seconds, chat_id)
+                continue
             except Exception as error:
                 reference = report_internal_error(
                     logger, "bulk_indexer_read", error, channel_id=chat_id

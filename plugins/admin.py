@@ -548,11 +548,13 @@ async def look_view(note=""):
         f"Home text  <b>{'Custom' if config.get('welcome_text') else 'Default'}</b>\n"
         f"Home media  <b>{'Set' if config.get('start_media') else 'Not set'}</b>\n"
         f"Delivery caption  <b>{'Custom' if config.get('file_caption_template') else 'Default'}</b>\n"
-        f"Auto-delete  <b>{_auto_delete_minutes(config)} min</b> (groups can override)"
+        f"Auto-delete  <b>{_auto_delete_minutes(config)} min</b> (groups can override)\n"
+        f"Forward protection  <b>{'On: files cannot be forwarded or saved' if config.get('protect_content') else 'Off'}</b>"
     )
     rows = [
         [btn(LOOK_FIELDS["welcome"], "ad:look:welcome"), btn(LOOK_FIELDS["media"], "ad:look:media")],
         [btn(LOOK_FIELDS["caption"], "ad:look:caption"), btn(LOOK_FIELDS["autodel"], "ad:look:autodel")],
+        [btn(f"🔒 Forward protection: {'On' if config.get('protect_content') else 'Off'}", "ad:look:protect")],
     ]
     return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
 
@@ -782,6 +784,10 @@ async def route(client, callback, data):
 
     if section == "look":
         field = rest[0] if rest else ""
+        if field == "protect":
+            config = await db.get_config()
+            await db.update_config("protect_content", not config.get("protect_content"))
+            return await show(await look_view())
         if field in LOOK_FIELDS:
             config = await db.get_config()
             return await open_prompt(

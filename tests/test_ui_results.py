@@ -12,7 +12,7 @@ asyncio.set_event_loop(asyncio.new_event_loop())
 
 from database.db import Database  # noqa: E402
 from plugins import filter as flt  # noqa: E402
-from plugins import group_connect, health_monitor  # noqa: E402
+from plugins import group_connect, group_settings, health_monitor  # noqa: E402
 from plugins import ui_text as u  # noqa: E402
 
 
@@ -365,7 +365,9 @@ def _patch_group(monkeypatch, found):
     monkeypatch.setattr(group_connect, "authorize_user_action", AsyncMock(
         return_value=SimpleNamespace(allowed=True, config={"auto_delete_time": 240})))
     monkeypatch.setattr(group_connect.db, "is_group_banned", AsyncMock(return_value=False), raising=False)
-    monkeypatch.setattr(group_connect.db, "get_group", AsyncMock(return_value=None), raising=False)
+    monkeypatch.setattr(group_connect.db, "get_group", AsyncMock(return_value={"settings": {}}), raising=False)
+    monkeypatch.setattr(group_connect.db, "get_prefix_suggestions", AsyncMock(return_value=[]), raising=False)
+    group_settings._options_cache.clear()
     monkeypatch.setattr(group_connect.db, "log_missed_search", AsyncMock(return_value=False), raising=False)
     monkeypatch.setattr(group_connect.db, "save_search", AsyncMock(), raising=False)
     monkeypatch.setattr(group_connect.db, "clear_old_searches", AsyncMock(), raising=False)

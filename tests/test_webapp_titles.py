@@ -265,7 +265,7 @@ async def test_warm_up_pings_every_shard_once_and_shortens_later_timeouts():
     store = srv.DbStore(db)
     assert store._read_timeout() == srv.WARMUP_TIMEOUT
     assert await asyncio.gather(store.warm_up(), store.search("leo"), store.search("kgf")) == [
-        2, {"results": [], "capped": False}, {"results": [], "capped": False}
+        2, *[{"results": [], "capped": False, "partial": False}] * 2
     ]
     assert [s.pings for s in db.dbs] == [1, 1, 1] and db.main_db.pings == 1  # one shared ping
     assert sorted(db.marked) == [(0, "webapp_warmup"), (2, "webapp_warmup")]

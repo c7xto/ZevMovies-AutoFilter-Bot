@@ -358,14 +358,14 @@ def file_caption(file_name, audio=None) -> str:
     return text
 
 
-def delete_warning(minutes) -> str:
+def delete_warning(minutes, protected=False) -> str:
     """Bilingual auto-delete warning in the start message's box style."""
     return "\n".join(
         [
             f"╭───⭓ ⏳ <b>{bold('AUTO-DELETE')}</b>",
             f"│ {sans('Gone in')} <b>{bold(f'{minutes} min')}</b>",
             f"│ {minutes} മിനിറ്റിൽ ഡിലീറ്റ് ആകും",
-            f"╰───⭓ 📌 {sans('Save it: forward to Saved Messages')}",
+            f"╰───⭓ 📌 {sans('Watch it before then' if protected else 'Save it: forward to Saved Messages')}",
         ]
     )
 

@@ -820,6 +820,7 @@ async def _send_cached_file(
     delete_seconds = int(config.get("auto_delete_time", 300))
     delete_minutes = max(1, delete_seconds // 60)
     caption = _build_caption(config, file_data, delete_minutes, client.me.username)
+    protect = bool(config.get("protect_content"))
     if is_stale_file(file_data):
         # The file_id belongs to another bot (a rebind is under way): never
         # try it. Copy from the source channel when the row says where.
@@ -833,6 +834,7 @@ async def _send_cached_file(
                 chat_id=chat_id,
                 from_chat_id=source_chat,
                 message_id=source_message,
+                protect_content=protect,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_delivery_markup(config),
@@ -842,6 +844,7 @@ async def _send_cached_file(
             return client.send_cached_media(
                 chat_id=chat_id,
                 file_id=file_data["file_id"],
+                protect_content=protect,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
                 reply_markup=_delivery_markup(config),
@@ -859,7 +862,7 @@ async def _send_cached_file(
             if warn:
                 warning = await telegram_call(
                     lambda: client.send_message(
-                        chat_id, ui_text.delete_warning(delete_minutes), parse_mode=ParseMode.HTML
+                        chat_id, ui_text.delete_warning(delete_minutes, protect), parse_mode=ParseMode.HTML
                     ),
                     route=f"{route}_warning",
                     policy=INTERACTIVE_RETRY,
@@ -1234,6 +1237,9 @@ async def search_all_results(query: str) -> dict:
     or the count cap with ``capped`` set when more exist ("1000+").
     """
     data = await db.get_full_search_results(query)
+    if data.get("incomplete") and not data.get("ranked"):
+        # Not "no results": a database was too slow or offline.
+        raise WorkloadRejected("The library is busy right now. Please search again in a moment.")
 
     def _order():
         seen = set()

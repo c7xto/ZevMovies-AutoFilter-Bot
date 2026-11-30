@@ -413,7 +413,11 @@ class DbStore:
             )
 
         ordered = await asyncio.to_thread(_order)
-        return {"results": [_slim(doc) for doc in ordered], "capped": bool(data.get("capped"))}
+        return {
+            "results": [_slim(doc) for doc in ordered],
+            "capped": bool(data.get("capped")),
+            "partial": bool(data.get("incomplete")),
+        }
 
     async def recent(self, limit=RECENT_FILES):
         """Newest files across readable shards (``_id`` order).

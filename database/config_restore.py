@@ -11,6 +11,7 @@ _RESTORABLE_CONFIG_TYPES = {
     "maintenance_mode": bool,
     "maintenance_message": str,
     "file_caption_template": str,
+    "protect_content": bool,
     "update_channel": str,
     "main_group": str,
     "group_whitelist_mode": str,

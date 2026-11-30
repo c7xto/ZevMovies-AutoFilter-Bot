@@ -453,7 +453,12 @@ async def _show_dupes_page(msg_or_callback, report, page=0):
 
 _PATTERN_NS = "fm-pattern"
 _PATTERN_TTL = 10 * 60
-CAM_PRESET = r"cam|predvd|hdcam|tsrip|1xbet"
+# A bare "cam" counts only as a whole word after the year, where release tags
+# stand: "Scam 1992", "The Cameraman" and the film "Cam (2018)" are kept.
+CAM_PRESET = (
+    r"camrip|hdcam|hqcam|predvd|tsrip|1xbet"
+    r"|(?<!\d)(?:19|20)\d{2}(?!\d).*(?<![a-z0-9])cam(?![a-z0-9])"
+)
 CAM_LABEL = "CAM / PreDVD / HDCAM / TSRip / 1xBet"
 
 
@@ -469,12 +474,14 @@ async def store_pattern(admin_id: int, pattern: str, label: str, count: int) -> 
     return key
 
 
-def _preview(label: str, count: int, key: str):
+def _preview(label: str, count: int, key: str, samples=()):
+    names = "".join(f"• <code>{_html(name[:90])}</code>\n" for name in samples)
     text = (
         "🧹 <b>Keyword cleanup • preview</b>\n\n"
         f"Matches: <code>{_html(label)}</code>\n"
         f"Files that would be removed from the database: <b>{count:,}</b>\n\n"
-        "Telegram channel posts are not touched. Delete these rows?"
+        + (f"Examples:\n{names}\n" if names else "")
+        + "Telegram channel posts are not touched. Delete these rows?"
     )
     markup = screen(
         [[InlineKeyboardButton(f"🗑 Delete {count:,} files", callback_data=f"fm_bulkconfirm#{key}")]],
@@ -487,7 +494,8 @@ async def _pattern_preview(admin_id: int, pattern: str, label: str):
     count = await db.count_by_pattern(pattern)
     if count == 0:
         return f"✅ No files match <code>{_html(label)}</code>. Nothing to delete.", _BACK_BTN
-    return _preview(label, count, await store_pattern(admin_id, pattern, label, count))
+    key = await store_pattern(admin_id, pattern, label, count)
+    return _preview(label, count, key, await db.sample_names_by_pattern(pattern))
 
 
 @Client.on_callback_query(filters.regex(r"^fm_quickpurgecam$") & filters.user(ADMIN_ID))
@@ -534,7 +542,8 @@ async def fm_bulk_confirm(client: Client, callback: CallbackQuery):
         # More files match than the admin approved: show the new count first.
         await local_state.delete(_PATTERN_NS, key)
         new_key = await store_pattern(callback.from_user.id, stored["pattern"], stored["label"], current)
-        text, markup = _preview(stored["label"], current, new_key)
+        samples = await db.sample_names_by_pattern(stored["pattern"])
+        text, markup = _preview(stored["label"], current, new_key, samples)
         await callback.message.edit_text(
             "⚠️ More files match now than in the preview. Nothing was deleted.\n\n" + text,
             reply_markup=markup,

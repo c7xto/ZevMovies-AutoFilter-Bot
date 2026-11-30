@@ -50,7 +50,8 @@ It runs on free tiers (MongoDB Atlas M0, optional TMDB key), updates itself from
 - Series grouped by season and episode (`S01E05`)
 - Language and quality filters, e.g. `Leo Malayalam 1080p`
 - Up to 1,000 matches per search, paged
-- Works in private chat and in groups
+- Works in private chat and in groups; new groups stay quiet until the bot is mentioned (`@YourBot Leo 2023`)
+- Group admins choose how it behaves with `/settings`
 
 </td>
 <td width="50%" valign="top">
@@ -300,6 +301,7 @@ Full details: [docs/UPDATE.md](docs/UPDATE.md).
 | `/start` | Everyone | Open the home screen |
 | `/help` | Everyone | How to search |
 | `/request <title>` | Everyone | Request a missing title |
+| `/settings` | Group admins | In a group: search mode, welcome, clean-up and delete timer |
 | `/admin` | Admin | Open the Control Center (library, appearance, access gates, preferences, health) |
 | `/stats` | Admin | Quick statistics |
 | `/filesearch <query>` | Admin | Find and manage indexed files |

@@ -271,16 +271,10 @@ async def gm_input_handler(client: Client, message: Message):
             minutes = int(message.text.strip())
             if minutes == 0:
                 # Remove per-group override — use global default
-                group = await db.get_group(group_id)
-                settings = group.get("settings", {}) if group else {}
-                settings.pop("auto_delete_time", None)
-                await db.update_group(group_id, {"settings": settings})
+                await db.update_group(group_id, {"settings.auto_delete_time": None})
                 await respond(f"✅ Group `{group_id}` will now use the **global auto-delete setting**.", reply_markup=back)
             elif 1 <= minutes <= 60:
-                group = await db.get_group(group_id)
-                settings = group.get("settings", {}) if group else {}
-                settings["auto_delete_time"] = minutes * 60
-                await db.update_group(group_id, {"settings": settings})
+                await db.update_group(group_id, {"settings.auto_delete_time": minutes * 60})
                 await respond(f"✅ Auto-delete for group `{group_id}` set to **{minutes} minute(s)**.", reply_markup=back)
             else:
                 await respond("❌ Value must be 0–60 minutes.", reply_markup=back)

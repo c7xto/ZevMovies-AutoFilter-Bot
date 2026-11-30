@@ -346,6 +346,7 @@ def test_all_callback_handlers_acknowledge_before_io():
         "answer_callback_safely",
         "enforce_user_action",
         "begin_prompt",
+        "is_group_admin",  # group /settings: decides the "admins only" alert text
         "cooldown",  # local_state.cooldown: in-memory, decides the Send-all alert text
     }
     for path in (ROOT / "plugins").glob("*.py"):

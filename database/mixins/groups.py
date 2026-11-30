@@ -17,7 +17,7 @@ class GroupsMixin:
                     "whitelisted": False,
                     "banned": False,
                     "search_count": 0,
-                    "settings": {},
+                    "settings": {"search_mode": "mention"},
                 }
             )
             return True
@@ -75,7 +75,11 @@ class GroupsMixin:
     async def increment_group_search(self, group_id):
         if self.groups_col is None:
             return
-        await self.groups_col.update_one({"_id": group_id}, {"$inc": {"search_count": 1}}, upsert=True)
+        await self.groups_col.update_one(
+            {"_id": group_id},
+            {"$inc": {"search_count": 1}, "$setOnInsert": {"settings": {"search_mode": "mention"}}},
+            upsert=True,
+        )
 
     async def get_top_groups(self, limit=10):
         if self.groups_col is None:

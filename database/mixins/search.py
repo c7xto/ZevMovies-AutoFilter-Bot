@@ -25,13 +25,14 @@ def _words_in_order(tokens, file_name) -> bool:
 
 
 class SearchMixin:
-    async def _indexed_token_search(self, token_groups, max_results, cursor=None):
+    async def _indexed_token_search(self, token_groups, max_results, cursor=None, *, failed=None):
         """Search indexed tokens with a per-shard keyset cursor.
 
         No user query scans ``file_name`` and no Mongo cursor calls ``skip``.
         Each continuation supplies the last ``_id`` observed on every shard,
         so work remains proportional to the requested page instead of the
-        number of earlier results.
+        number of earlier results. ``failed`` (a list) collects the shards
+        that did not answer.
         """
         filters = [{"search_tokens": {"$all": list(dict.fromkeys(group))}} for group in token_groups if group]
         if not filters:
@@ -68,10 +69,14 @@ class SearchMixin:
                     "Indexed search Cluster %s skipped after the 4s latency budget",
                     index + 1,
                 )
+                if failed is not None:
+                    failed.append(index)
                 return index, []
             except Exception as e:
                 # A secondary cluster outage should degrade result coverage,
                 # not take the entire search feature down.
+                if failed is not None:
+                    failed.append(index)
                 self.mark_shard_error(index, e)
                 logger.warning(
                     "Indexed search Cluster %s failed error_type=%s",
@@ -108,11 +113,17 @@ class SearchMixin:
         return files[:max_results], next_cursor if has_more else None
 
     async def _get_search_page_uncached(self, query, max_results=40, cursor=None):
+        """The page, marked ``incomplete`` when a cluster did not answer."""
+        failed = []
+        page = await self._find_search_page(query, max_results, cursor, failed)
+        return {**page, "incomplete": True} if failed else page
+
+    async def _find_search_page(self, query, max_results, cursor, failed):
         """Use indexed Mongo candidates followed by fuzzy title ranking."""
         if isinstance(query, list):
             token_groups = [search_tokens_for_name(str(item))[:12] for item in query if str(item).strip()]
             results, next_cursor = await self._indexed_token_search(
-                token_groups, max_results, cursor
+                token_groups, max_results, cursor, failed=failed
             )
             return {"results": results, "next_cursor": next_cursor}
 
@@ -125,7 +136,7 @@ class SearchMixin:
         candidate_limit = max(80, max_results * 2)
 
         candidates, next_cursor = await self._indexed_token_search(
-            [words], candidate_limit, cursor
+            [words], candidate_limit, cursor, failed=failed
         )
         ranked = rank_search_results(query, candidates, max_results)
         if ranked or cursor:
@@ -138,7 +149,7 @@ class SearchMixin:
         title_words = [word for word in words if not _is_optional_search_token(word)]
         if title_words and title_words != words:
             candidates, next_cursor = await self._indexed_token_search(
-                [title_words], candidate_limit, cursor
+                [title_words], candidate_limit, cursor, failed=failed
             )
             ranked = rank_search_results(query, candidates, max_results)
             if ranked:
@@ -155,7 +166,7 @@ class SearchMixin:
             if not suggestion_words:
                 continue
             candidates, next_cursor = await self._indexed_token_search(
-                [suggestion_words], candidate_limit, None
+                [suggestion_words], candidate_limit, None, failed=failed
             )
             ranked = rank_search_results(query, candidates, max_results)
             if ranked:
@@ -173,7 +184,8 @@ class SearchMixin:
         if cached is not None:
             return cached
         page = await self._get_search_page_uncached(query, max_results, cursor)
-        await local_state.set_json("search-query", cache_key, page, ttl=120)
+        if not page.get("incomplete"):  # the next search tries again
+            await local_state.set_json("search-query", cache_key, page, ttl=120)
         return page
 
     async def get_search_results(self, query, max_results=40, offset=0):
@@ -259,7 +271,13 @@ class SearchMixin:
         ranked = list(page.get("results") or [])
         tokens = page.get("tokens") or []
         if not ranked or not tokens:
-            return {"ranked": ranked, "extra": [], "total": len(ranked), "capped": False}
+            return {
+                "ranked": ranked,
+                "extra": [],
+                "total": len(ranked),
+                "capped": False,
+                "incomplete": bool(page.get("incomplete")),
+            }
         total, capped = await self.count_search_matches(tokens, cap)
         extra = []
         if total > len(ranked):

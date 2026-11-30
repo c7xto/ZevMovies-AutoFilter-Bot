@@ -7,6 +7,19 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
+WORKER_RESTART_SECONDS = 10
+
+
+async def keep_running(worker, name: str):
+    """Run an endless worker again after an unexpected error (a short database
+    outage must not end it until the next restart)."""
+    while True:
+        try:
+            return await worker()
+        except Exception as error:
+            logger.error("worker_restarted name=%s error_type=%s", name, type(error).__name__, exc_info=True)
+            await asyncio.sleep(WORKER_RESTART_SECONDS)
+
 
 class TaskConflict(RuntimeError):
     pass

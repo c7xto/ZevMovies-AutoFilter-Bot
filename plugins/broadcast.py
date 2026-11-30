@@ -5,7 +5,7 @@ import time
 from collections import deque
 
 from pyrogram import Client, filters
-from pyrogram.errors import InputUserDeactivated, MessageNotModified, UserIsBlocked
+from pyrogram.errors import FloodWait, InputUserDeactivated, MessageNotModified, UserIsBlocked
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, Message
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 
@@ -326,6 +326,8 @@ async def _run_broadcast_job(client, job):
                 except (InputUserDeactivated, UserIsBlocked):
                     outcome = "blocked_user"
                     await db.delete_user(user_id)
+                except FloodWait:
+                    raise  # the worker waits, then continues with this user
                 except Exception as error:
                     outcome = "failed_user"
                     logger.info("User broadcast failed error_type=%s", type(error).__name__)
@@ -347,6 +349,8 @@ async def _run_broadcast_job(client, job):
                 broadcast_message = await _copy_broadcast(client, job, group_id, "group")
                 await _apply_delivery_options(broadcast_message, job, "group")
                 outcome = "sent_group"
+            except FloodWait:
+                raise
             except Exception as error:
                 outcome = "failed_group"
                 logger.info("Group broadcast failed error_type=%s", type(error).__name__)
@@ -378,6 +382,14 @@ async def run_broadcast_worker(client):
             await _run_broadcast_job(client, job)
         except asyncio.CancelledError:
             raise
+        except FloodWait as error:
+            # Not a failure: nobody was marked, the same recipient is next.
+            delay = int(getattr(error, "value", 0) or 60) + 5
+            await db.retry_broadcast(job["_id"], job["lock_token"], error, delay, count_attempt=False)
+            job["status"] = "pending"
+            job["due_at"] = time.time() + delay
+            logger.warning("Broadcast waits %ss for Telegram job=%s", delay, job.get("_id"))
+            await _edit_broadcast_status(client, job, force=True)
         except Exception as error:
             attempts = int(job.get("attempts", 0)) + 1
             if attempts >= 8:

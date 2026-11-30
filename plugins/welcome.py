@@ -7,6 +7,7 @@ from pyrogram.types import (
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from pyrogram.enums import ChatMemberStatus, ParseMode
 from database.db import db
+from plugins.group_settings import get_group_options
 from utils import _no_preview, html_user_mention
 
 load_dotenv()
@@ -20,6 +21,8 @@ async def _auto_delete_welcome(msg, delay=300):
 
 @Client.on_message(filters.new_chat_members | filters.left_chat_member, group=1)
 async def delete_service_messages(client: Client, message: Message):
+    if not (await get_group_options(message.chat.id))["clean_service"]:
+        return
     try:
         await message.delete()
     except Exception:
@@ -36,6 +39,9 @@ async def welcome_new_member(client: Client, update: ChatMemberUpdated):
     if old and old.status in [ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED]:
         return
     if new.user.id == client.me.id:
+        return
+    options = await get_group_options(update.chat.id)
+    if not options["welcome"]:
         return
 
     config = await db.get_config()
@@ -57,8 +63,12 @@ async def welcome_new_member(client: Client, update: ChatMemberUpdated):
     welcome_text = (
         f"👋 Welcome, {html_user_mention(new.user)}!\n\n"
         f"<blockquote>"
-        f"Type any movie or series name here to search.\n"
-        f"Files are sent directly to your PM.\n\n"
+        + (
+            f"Mention @{client.me.username} with a movie or series name to search.\n"
+            if options["quiet"]
+            else "Type any movie or series name here to search.\n"
+        )
+        + f"Files are sent directly to your PM.\n\n"
         f"Example: <code>Leo</code> or <code>Aadujeevitham 2024</code>"
         f"</blockquote>\n\n"
         f"<i>🗑 This message auto-deletes in {auto_delete_mins} minutes.</i>"

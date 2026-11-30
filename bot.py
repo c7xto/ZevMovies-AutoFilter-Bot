@@ -117,7 +117,7 @@ from plugins.health_monitor import (
     run_cache_reaper,
     run_deletion_worker,
 )
-from plugins.task_supervisor import supervisor
+from plugins.task_supervisor import keep_running, supervisor
 from tmdb import close_tmdb_client, start_tmdb_client
 
 # Suppress noisy third-party logs
@@ -290,11 +290,15 @@ class AutoFilterBot(Client):
 
         from plugins.broadcast import run_broadcast_worker
 
-        supervisor.spawn(run_broadcast_worker(self), key="worker:broadcast", owner="bot")
+        supervisor.spawn(
+            keep_running(lambda: run_broadcast_worker(self), "broadcast"), key="worker:broadcast", owner="bot"
+        )
         logger.info("✅ Durable broadcast worker started.")
         from plugins.bulk_indexer import run_indexer_worker
 
-        supervisor.spawn(run_indexer_worker(self), key="worker:indexer", owner="bot")
+        supervisor.spawn(
+            keep_running(lambda: run_indexer_worker(self), "indexer"), key="worker:indexer", owner="bot"
+        )
         from plugins.live_library import run_live_indexer
 
         supervisor.spawn(run_live_indexer(self), key="worker:live-indexer", owner="bot")

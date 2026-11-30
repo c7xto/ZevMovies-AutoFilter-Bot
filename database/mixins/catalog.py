@@ -230,6 +230,17 @@ class CatalogMixin:
             self._invalidate_file_count()
         return deleted_total
 
+    async def sample_names_by_pattern(self, pattern, limit=4):
+        """A few matching names from every cluster, for the cleanup preview."""
+        names = []
+        for col in self.file_cols:
+            try:
+                cursor = col.find({"file_name": {"$regex": pattern, "$options": "i"}}, {"file_name": 1}).limit(limit)
+                names += [doc["file_name"] async for doc in cursor]
+            except Exception:
+                pass
+        return names
+
     async def count_by_pattern(self, pattern):
         total = 0
         for col in self.file_cols:

@@ -332,7 +332,11 @@ async def test_input_catchers_ignore_every_bot_command(fake_db, command):
 
 @pytest.mark.asyncio
 async def test_pattern_cleanup_keeps_user_text_out_of_callback_data(monkeypatch):
-    fake = SimpleNamespace(count_by_pattern=AsyncMock(return_value=7), purge_by_pattern=AsyncMock(return_value=7))
+    fake = SimpleNamespace(
+        count_by_pattern=AsyncMock(return_value=7),
+        purge_by_pattern=AsyncMock(return_value=7),
+        sample_names_by_pattern=AsyncMock(return_value=["Leo <1>.mkv"]),
+    )
     monkeypatch.setattr(file_manager, "db", fake)
     user_text = "Leo #2023 (Tamil) .* | everything"
     await set_state(ADMIN, "fm_bulkdelete", prompt_chat_id=ADMIN, prompt_message_id=10, return_text="x")
@@ -368,12 +372,17 @@ async def test_old_raw_pattern_buttons_never_delete(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_pattern_cleanup_re_previews_when_more_files_match(monkeypatch):
-    fake = SimpleNamespace(count_by_pattern=AsyncMock(return_value=50), purge_by_pattern=AsyncMock())
+    fake = SimpleNamespace(
+        count_by_pattern=AsyncMock(return_value=50),
+        purge_by_pattern=AsyncMock(),
+        sample_names_by_pattern=AsyncMock(return_value=["Leo <1>.mkv"]),
+    )
     monkeypatch.setattr(file_manager, "db", fake)
     key = await file_manager.store_pattern(ADMIN, "hdcam", "HDCAM", 5)
     callback = _callback(f"fm_bulkconfirm#{key}")
     await file_manager.fm_bulk_confirm(_client(), callback)
     fake.purge_by_pattern.assert_not_awaited()
+    assert "Leo &lt;1&gt;.mkv" in callback.message.edit_text.await_args.args[0]
     assert "Delete 50 files" in str(callback.message.edit_text.await_args.kwargs["reply_markup"].inline_keyboard)
 
 

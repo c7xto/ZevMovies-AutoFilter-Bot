@@ -667,6 +667,12 @@ class Database(
                     )
                 logger.info(f"✅ Indexes verified on Cluster {i + 1}")
             except Exception as e:
+                if i > 0 and isinstance(e, ConnectionFailure):
+                    # Searches already skip an offline optional cluster; its
+                    # indexes are checked again on the next start.
+                    self.mark_shard_error(i, e)
+                    logger.warning("⚠️ Indexes not verified on offline Cluster %s", i + 1)
+                    continue
                 raise RequiredIndexError(
                     f"Could not verify required movie indexes on Cluster {i + 1}: {e}"
                 ) from e

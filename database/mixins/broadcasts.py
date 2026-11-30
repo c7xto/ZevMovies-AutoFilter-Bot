@@ -130,7 +130,9 @@ class BroadcastMixin:
         )
         return result.matched_count == 1
 
-    async def retry_broadcast(self, job_id, lock_token: str, error: Exception, delay_seconds: int) -> bool:
+    async def retry_broadcast(
+        self, job_id, lock_token: str, error: Exception, delay_seconds: int, count_attempt: bool = True
+    ) -> bool:
         if self.broadcast_col is None:
             return False
         result = await self.broadcast_col.update_one(
@@ -142,7 +144,7 @@ class BroadcastMixin:
                     "last_error_type": type(error).__name__,
                     "last_error": str(error)[:500],
                 },
-                "$inc": {"attempts": 1},
+                "$inc": {"attempts": 1 if count_attempt else 0},
                 "$unset": {"lock_token": "", "locked_until": "", "control_requested": ""},
             },
         )
