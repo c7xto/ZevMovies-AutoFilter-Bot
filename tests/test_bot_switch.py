@@ -317,3 +317,73 @@ def test_moved_bot_session_name_uses_only_the_bot_id(monkeypatch, tmp_path):
     moved.build_client(OTHER_TOKEN, tmp_path, broadcast=True)
     assert captured["name"] == "moved-777777-broadcast"
     assert captured["no_updates"] is True
+
+
+# ── reminders until each chat has moved ─────────────────────────────────────
+
+
+class _Cursor:
+    def __init__(self, docs):
+        self.docs = docs
+
+    def __aiter__(self):
+        async def gen():
+            for doc in self.docs:
+                yield doc
+        return gen()
+
+
+class _RemindDB:
+    def __init__(self, users, groups, moved):
+        self._users, self._groups, self._moved = users, groups, moved
+        self.users_col = SimpleNamespace(find=lambda query, proj: _Cursor(
+            [{"_id": u} for u in query["_id"]["$in"] if u in self._moved]))
+
+    async def get_banned_users(self):
+        return []
+
+    async def iter_user_ids_after(self):
+        for u in self._users:
+            yield u
+
+    async def iter_broadcast_groups_after(self):
+        for g in self._groups:
+            yield g
+
+
+class _RemindClient:
+    def __init__(self, groups_with_bot=(), blocked=()):
+        self.sent, self.deleted, self.next_id = [], [], 100
+        self.groups_with_bot, self.blocked = set(groups_with_bot), set(blocked)
+
+    async def send_message(self, chat_id, text, **_):
+        if chat_id in self.blocked:
+            raise moved.UserIsBlocked()
+        self.next_id += 1
+        self.sent.append(chat_id)
+        return SimpleNamespace(id=self.next_id)
+
+    async def delete_messages(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+
+    async def get_chat_member(self, chat_id, user_id):
+        status = "ChatMemberStatus.MEMBER" if chat_id in self.groups_with_bot else "ChatMemberStatus.LEFT"
+        return SimpleNamespace(status=status)
+
+
+async def _no_sleep(_):
+    return None
+
+
+def test_reminders_skip_moved_chats_replace_the_last_one_and_drop_blocked():
+    db = _RemindDB(users=[1, 2, 3], groups=[-10, -20], moved={2})
+    client = _RemindClient(groups_with_bot={-20}, blocked={3})
+    state = {"last": {"1": 50, "-20": 60}}
+    summary = asyncio.run(moved.remind_round(client, db, state, "t", None, "999", sleep=_no_sleep))
+    assert client.sent == [1, -10]                  # user 2 started the new bot, group -20 added it, 3 blocked
+    assert (1, 50) in client.deleted and (-20, 60) in client.deleted
+    assert state["dead"] == [3] and "-20" not in state["last"] and state["last"]["1"] == 101
+    assert summary["moved"] == 2 and summary["sent"] == 2
+    client.sent.clear()
+    asyncio.run(moved.remind_round(client, db, state, "t", None, "999", sleep=_no_sleep))
+    assert client.sent == [1, -10]                  # blocked user is not tried again

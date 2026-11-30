@@ -18,6 +18,16 @@ class UsersMixin:
         except Exception:
             return False
 
+    async def mark_bot_user(self, user_id, bot_id):
+        """Record that this user started ``bot_id`` (after a bot switch, the old
+        bot's reminders stop for users the new bot has recorded)."""
+        if self.users_col is None or not bot_id:
+            return
+        try:
+            await self.users_col.update_one({"_id": user_id}, {"$addToSet": {"bots": str(bot_id)}})
+        except Exception:
+            pass
+
     async def get_all_users(self):
         if self.users_col is None:
             return []

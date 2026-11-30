@@ -390,6 +390,9 @@ async def start_handler(client: Client, message: Message):
 
     # 2. Silently log the user to the database
     is_new = await db.save_user(message.from_user.id, message.from_user.first_name)
+    from database.file_bot import current_file_bot
+
+    await db.mark_bot_user(message.from_user.id, current_file_bot())
 
     if is_new and LOG_CHANNEL_ID:
         try:

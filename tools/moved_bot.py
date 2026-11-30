@@ -4,6 +4,11 @@
     python tools/moved_bot.py --broadcast   # send the announcement once to every known user/group
     python tools/moved_bot.py --dry-run     # only count the broadcast recipients
 
+With MOVED_REMIND_HOURS set (e.g. 2), the notice bot also re-sends the
+announcement every N hours to each chat that has not moved yet: users the new
+bot has recorded on /start and groups that already have the new bot are skipped,
+the previous reminder is deleted first, and blocked chats are dropped.
+
 Reads OLD_BOT_TOKEN, API_ID and API_HASH from the environment / .env (the token
 is never printed). NEW_BOT_USERNAME (required, without @) names the new bot and
 NEW_BOT_NAME (optional) is its display name in the announcement; BOT_NAME is the
@@ -286,10 +291,106 @@ async def _serve(token: str, runtime_dir: Path, new: NewBot) -> None:
     register_handlers(client, MovedNotice(new))
     await client.start()
     logger.info("moved notice running as @%s -> @%s", client.me.username, new.username)
+    hours = float(os.getenv("MOVED_REMIND_HOURS") or 0)
+    reminders = None
+    if hours > 0:
+        from database.db import db
+        from database.file_bot import current_file_bot
+
+        reminders = asyncio.create_task(remind_loop(
+            client, db, runtime_dir, new, current_file_bot(), hours * 3600))
     try:
         await idle()
     finally:
+        if reminders:
+            reminders.cancel()
         await client.stop()
+
+
+# ── reminders until each chat has moved ──────────────────────────────────────
+
+REMIND_STATE_FILE = "moved_reminders.json"
+
+
+async def moved_users(database, user_ids: list[int], new_bot_id: str) -> set[int]:
+    """Users the new bot has recorded (they tapped Start there)."""
+    found = database.users_col.find({"_id": {"$in": user_ids}, "bots": str(new_bot_id)}, {"_id": 1})
+    return {doc["_id"] async for doc in found}
+
+
+async def group_has_bot(client, group_id: int, new_bot_id: str) -> bool:
+    try:
+        member = await client.get_chat_member(group_id, int(new_bot_id))
+    except Exception:
+        return False
+    return "LEFT" not in str(member.status).upper() and "BANNED" not in str(member.status).upper()
+
+
+async def remind_round(client, database, state: dict, text: str, markup, new_bot_id: str,
+                       sleep=asyncio.sleep) -> dict:
+    """One reminder to every chat that has not moved; the previous reminder in
+    that chat is deleted first, so each chat shows only the latest one."""
+    users, groups = await collect_recipients(database)
+    dead = set(state.setdefault("dead", []))
+    last = state.setdefault("last", {})
+    done = await moved_users(database, users, new_bot_id) if new_bot_id else set()
+    summary = {"sent": 0, "moved": len(done), "skipped_dead": 0, "failed": 0}
+    for chat_id in users + groups:
+        if chat_id in dead:
+            summary["skipped_dead"] += 1
+            continue
+        if chat_id in done or (chat_id in groups and await group_has_bot(client, chat_id, new_bot_id)):
+            if chat_id not in done:
+                summary["moved"] += 1
+            previous = last.pop(str(chat_id), None)
+            if previous:
+                try:
+                    await client.delete_messages(chat_id, previous)
+                except Exception:
+                    pass
+            continue
+        previous = last.get(str(chat_id))
+        if previous:
+            try:
+                await client.delete_messages(chat_id, previous)
+            except Exception:
+                pass
+        try:
+            sent = await client.send_message(chat_id, text, parse_mode=ParseMode.HTML,
+                                             reply_markup=markup, link_preview_options=NO_PREVIEW)
+            last[str(chat_id)] = sent.id
+            summary["sent"] += 1
+        except FloodWait as wait:
+            await sleep(float(wait.value or 1) + 1)
+            summary["failed"] += 1
+        except (*BLOCKED_ERRORS, PeerIdInvalid):
+            dead.add(chat_id)
+            last.pop(str(chat_id), None)
+        except Exception as error:
+            logger.info("reminder failed error_type=%s", type(error).__name__)
+            summary["failed"] += 1
+        await sleep(1.0)
+    state["dead"] = sorted(dead)
+    return summary
+
+
+async def remind_loop(client, database, runtime_dir: Path, new: NewBot, new_bot_id: str,
+                      interval: float, sleep=asyncio.sleep) -> None:
+    path = Path(runtime_dir) / REMIND_STATE_FILE
+    text, markup = announcement(client.me.username, new), moved_markup(new)
+    while True:
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        wait = state.get("last_round", 0) + interval - time.time()
+        if wait > 0:
+            await sleep(wait)
+            continue
+        try:
+            summary = await remind_round(client, database, state, text, markup, new_bot_id, sleep=sleep)
+            logger.info("moved reminder round: %s", _summary_line(summary))
+        except Exception as error:
+            logger.warning("moved reminder round failed error_type=%s", type(error).__name__)
+        state["last_round"] = time.time()
+        path.write_text(json.dumps(state), encoding="utf-8")
 
 
 async def _broadcast(token: str | None, runtime_dir: Path, new: NewBot | None, dry_run: bool,
