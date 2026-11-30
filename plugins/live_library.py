@@ -239,7 +239,16 @@ async def run_live_indexer(client):
         await asyncio.sleep(0.1 if receipt else 1)
 
 
-async def resolve_candidate(candidate, persistence, destination):
+def release_destinations(config):
+    """The updates channel, plus any channels that get the same posts."""
+    main = int(config.get("update_channel_id") or 0)
+    if not main:
+        return []
+    mirrors = [int(value) for value in config.get("update_channel_mirrors") or []]
+    return [main] + [value for value in dict.fromkeys(mirrors) if value != main]
+
+
+async def resolve_candidate(candidate, persistence, destinations):
     parsed = dict(candidate["parsed"])
     # Durable manual choices take precedence. Auto resolutions are not reused
     # for different filenames until those filenames pass the same strict check.
@@ -266,7 +275,9 @@ async def resolve_candidate(candidate, persistence, destination):
             persistence.candidates, candidate, {"state": "review", "error": "AmbiguousMetadata"}
         )
         return
-    await persistence.attach(candidate, metadata, destination)
+    # The main channel last: attach() finishes the candidate, and it keeps that release.
+    for destination in reversed(destinations):
+        await persistence.attach(candidate, metadata, destination)
 
 
 def release_title(post):
@@ -398,19 +409,19 @@ async def run_release_worker(client):
         collection = None
         try:
             config = await db.get_config()
-            destination = int(config.get("update_channel_id") or 0)
+            destinations = release_destinations(config)
             await persistence.recover_uncertain()
-            if destination:
+            if destinations:
                 collection = persistence.candidates
                 job = await persistence.claim(collection, ["pending"])
                 if job:
                     async with asyncio.timeout(60):
-                        await resolve_candidate(job, persistence, destination)
+                        await resolve_candidate(job, persistence, destinations)
                 job = None
                 if config.get("release_posts_enabled", False):
                     collection = persistence.posts
                     job = await persistence.claim(
-                        collection, ["pending", "posted"], extra={"destination": destination}
+                        collection, ["pending", "posted"], extra={"destination": {"$in": destinations}}
                     )
                     if job:
                         async with asyncio.timeout(60):

@@ -119,6 +119,30 @@ def choose_match(parsed, results):
     return matches[0] if len(matches) == 1 else None
 
 
+def spelling_variant(title):
+    """Common transliteration variant: "Sathya" and "Satya" are one name."""
+    return re.sub(r"(?<=[td])h", "", title, flags=re.I)
+
+
+def choose_spelling_variant(parsed, results):
+    """One row whose name differs only by that spelling. Because the name is
+    not exact, the year and the original language must both agree as well."""
+    from tmdb import LANGUAGE_CODES
+
+    codes = {LANGUAGE_CODES[lang] for lang in parsed["languages"] if lang in LANGUAGE_CODES}
+    if not parsed["year"] or not codes:
+        return None
+    key = _match_key(spelling_variant(parsed["title"]))
+    matches = [
+        row for row in results
+        if str(row.get("release_date") or row.get("first_air_date") or "")[:4] == parsed["year"]
+        and row.get("original_language") in codes
+        and key in {_match_key(spelling_variant(str(row.get(field) or "")))
+                    for field in ("title", "original_title", "name", "original_name")}
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def render_release(post, summary):
     from html import escape
 

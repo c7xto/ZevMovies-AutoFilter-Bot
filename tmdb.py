@@ -127,13 +127,16 @@ async def _fetch_movie_data(query):
     return await _fetch_legacy_multi(session, query)
 
 
+RELEASE_SEARCH_PAGES = 5
+
+
 async def release_metadata(parsed, *, confirmed_id=None):
     """Type-aware metadata; ambiguity is distinct from an API outage.
 
     Return None only for an actual no-match. Transport/configuration failures
     raise so the durable resolver retries instead of caching a false absence.
     """
-    from plugins.release_identity import choose_match
+    from plugins.release_identity import choose_match, choose_spelling_variant, spelling_variant
 
     cache_key = ("release", parsed["identity"], confirmed_id,
                  parsed.get("season"), tuple(parsed.get("episodes", [])))
@@ -163,14 +166,25 @@ async def release_metadata(parsed, *, confirmed_id=None):
     if kind == "tv" and parsed.get("season") is None:
         return None
     if confirmed_id is None:
-        params = {"query": parsed["title"], "include_adult": "false"}
-        if kind == "movie" and parsed.get("year"):
-            params["year"] = parsed["year"]
-        data = await fetch(f"search/{kind}", params)
-        # Refuse partial result sets: a later page could contain a remake.
-        if not data or data.get("total_pages", 1) > 1:
-            return None
-        match = choose_match(parsed, data.get("results", []))
+        async def search(title):
+            params = {"query": title, "include_adult": "false"}
+            if kind == "movie" and parsed.get("year"):
+                params["year"] = parsed["year"]
+            rows, page, pages = [], 1, 1
+            while page <= pages:
+                data = await fetch(f"search/{kind}", {**params, "page": page})
+                pages = (data or {}).get("total_pages", 1)
+                # Refuse partial result sets: a later page could contain a remake.
+                if not data or pages > RELEASE_SEARCH_PAGES:
+                    return []
+                rows += data.get("results", [])
+                page += 1
+            return rows
+
+        match = choose_match(parsed, await search(parsed["title"]))
+        variant = spelling_variant(parsed["title"])
+        if not match and variant != parsed["title"]:
+            match = choose_spelling_variant(parsed, await search(variant))
         if not match:
             return None
         confirmed_id = match["id"]

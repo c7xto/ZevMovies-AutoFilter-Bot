@@ -23,7 +23,8 @@ from pyrogram.errors import FloodWait, MessageNotModified
 
 from database.releases import ReleaseStore
 from plugins.release_identity import (
-    choose_match, fallback_metadata, parse_release, release_search_title, render_release,
+    choose_match, choose_spelling_variant, fallback_metadata, parse_release,
+    release_search_title, render_release, spelling_variant,
 )
 from plugins import live_library as live
 import tmdb
@@ -388,6 +389,36 @@ def test_matching_accepts_punctuation_longer_titles_and_language():
     assert choose_match(parse_release("Orbit 2026 720p.mkv"), same) is None
 
 
+def test_spelling_variant_needs_year_and_language():
+    rows = [{"id": 7, "name": "Satyavani", "first_air_date": "2026-11-01", "original_language": "ml"},
+            {"id": 8, "name": "Satyavani", "first_air_date": "2019-01-01", "original_language": "hi"}]
+    assert spelling_variant("Sathyavani") == "Satyavani"
+    assert choose_spelling_variant(parse_release("Sathyavani 2026 S01E01 Malayalam.mkv"), rows)["id"] == 7
+    assert choose_spelling_variant(parse_release("Sathyavani 2026 S01E01 Tamil.mkv"), rows) is None
+    assert choose_spelling_variant(parse_release("Sathyavani S01E01 Malayalam.mkv"), rows) is None
+
+
+@pytest.mark.asyncio
+async def test_release_search_reads_every_page_but_not_a_huge_set(monkeypatch):
+    def session(pages):
+        def get(url, params=None):
+            if "/search/" not in url:
+                return MetadataResponse({"title": "Orbit", "release_date": "2026-02-01"})
+            hit = [{"id": 5, "title": "Orbit", "release_date": "2026-02-01"}] if params["page"] == 2 else []
+            return MetadataResponse({"results": hit, "total_pages": pages})
+        return SimpleNamespace(get=get)
+
+    for pages, found in ((3, True), (9, False)):
+        tmdb._cache.clear()
+        monkeypatch.setattr(tmdb, "start_tmdb_client", AsyncMock(return_value=session(pages)))
+        assert bool(await tmdb.release_metadata(parse_release("Orbit 2026 720p.mkv"))) is found
+
+
+def test_release_destinations_main_first_without_repeats():
+    assert live.release_destinations({"update_channel_id": -1, "update_channel_mirrors": [-2, -1, -2]}) == [-1, -2]
+    assert live.release_destinations({"update_channel_mirrors": [-2]}) == []
+
+
 def test_search_title_and_fallback_rules():
     assert release_search_title("Some Film Extended English 1080p BD Rip D") == "Some Film"
     assert release_search_title("Johnny English") == "Johnny English"
@@ -420,7 +451,7 @@ async def test_mongo_metadata_outage_keeps_candidate_pending(mongo_store, monkey
     candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
     monkeypatch.setattr(live, "release_metadata", AsyncMock(side_effect=TimeoutError()))
     with pytest.raises(TimeoutError):
-        await live.resolve_candidate(candidate, mongo_store, -100123)
+        await live.resolve_candidate(candidate, mongo_store, [-100123])
     assert (await mongo_store.candidates.find_one({}))["state"] == "pending"
     assert await mongo_store.posts.count_documents({}) == 0
 
@@ -437,7 +468,7 @@ async def test_mongo_vague_name_without_metadata_waits_for_admin(mongo_store, mo
     )
     candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
-    await live.resolve_candidate(candidate, mongo_store, -100123)
+    await live.resolve_candidate(candidate, mongo_store, [-100123])
     assert (await mongo_store.candidates.find_one({}))["state"] == "review"
     assert await mongo_store.posts.count_documents({}) == 0
 
@@ -454,7 +485,7 @@ async def test_mongo_title_without_metadata_is_posted_without_a_poster(mongo_sto
     )
     candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
-    await live.resolve_candidate(candidate, mongo_store, -100123)
+    await live.resolve_candidate(candidate, mongo_store, [-100123])
     assert (await mongo_store.candidates.find_one({}))["state"] == "resolved"
     post = await mongo_store.posts.find_one({})
     assert post["metadata"]["title"] == "Life" and post["metadata"]["poster"] is None
@@ -470,13 +501,14 @@ async def _resolve(monkeypatch, name):
         candidates=SimpleNamespace(find_one=AsyncMock(return_value=None)), finish=AsyncMock(), attach=AsyncMock())
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
     parsed = parse_release(name)
-    await live.resolve_candidate({"identity": parsed["identity"], "parsed": parsed}, persistence, -100123)
+    await live.resolve_candidate({"identity": parsed["identity"], "parsed": parsed}, persistence, [-100123, -100456])
     return persistence
 
 
 @pytest.mark.asyncio
 async def test_unmatched_title_is_attached_for_posting_but_vague_name_is_not(monkeypatch):
     posted = await _resolve(monkeypatch, "Some Show S01E02 Name.mkv")
+    assert [call.args[2] for call in posted.attach.await_args_list] == [-100456, -100123]
     _, metadata, destination = posted.attach.await_args.args
     assert metadata["title"] == "Some Show" and metadata["poster"] is None and destination == -100123
     posted.finish.assert_not_awaited()
