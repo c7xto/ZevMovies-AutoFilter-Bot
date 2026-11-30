@@ -19,7 +19,7 @@ _SEP = r"[\s._\-–—|:+]+"
 # that are also common title acronyms are deliberately not listed.
 KNOWN_TAGS = frozenset({
     "MM", "CF", "TG", "MCHD", "TIF", "PFM", "DFBC", "MLM", "GKL",
-    "KMH", "IMC", "OMKV", "YDF", "MZM",
+    "KMH", "IMC", "OMKV", "YDF", "MZM", "KC",
 })
 _LANGUAGES = r"(?:tamil|malayalam|telugu|hindi|kannada|english)"
 # Words in front of a title that announce an upload, optionally followed

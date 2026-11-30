@@ -17,6 +17,13 @@ from database.search_text import (
 logger = logging.getLogger("database.db")
 
 
+def _words_in_order(tokens, file_name) -> bool:
+    """The search words appear in the name in the order typed, so a search for
+    "breaking bad s01e01" does not trail with "The Bad Guys Breaking In S01E01"."""
+    remaining = iter(search_tokens_for_name(str(file_name or "")))
+    return all(token in remaining for token in tokens)
+
+
 class SearchMixin:
     async def _indexed_token_search(self, token_groups, max_results, cursor=None):
         """Search indexed tokens with a per-shard keyset cursor.
@@ -261,7 +268,12 @@ class SearchMixin:
             seen = {str(doc.get("_id")) for doc in ranked_all}
             ranked = ranked_all + [doc for doc in ranked if str(doc.get("_id")) not in seen]
             seen = {str(doc.get("_id")) for doc in ranked}
-            extra = [doc for doc in matches if str(doc.get("_id")) not in seen]
+            extra = [
+                doc
+                for doc in matches
+                if str(doc.get("_id")) not in seen
+                and _words_in_order(tokens, doc.get("file_name", ""))
+            ]
         return {
             "ranked": ranked,
             "extra": extra,

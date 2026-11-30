@@ -144,3 +144,12 @@ async def test_dm_card_without_a_language_stays_ambiguous(monkeypatch):
     monkeypatch.setattr(tmdb, "tmdb_configured", lambda: True)
     results = [_f(1, "MM Leo 2023 1080p.mkv"), _f(2, "Leo.2023.720p.mkv")]
     assert await flt._lookup_results_card(results, "leo") is None
+
+
+def test_language_before_the_year_and_kc_tag_leave_the_title():
+    from plugins.filter import _display_title
+
+    assert _display_title("KC Leo Tam 2023 720p NF mkv") == ("Leo", "2023")
+    assert _display_title("Leo Kannada 2023 1080p NF WEB DL mkv") == ("Leo", "2023")
+    assert _display_title("Johnny English 2003 720p mkv") == ("Johnny English", "2003")
+    assert _display_title("Hindi Medium 2017 1080p mkv") == ("Hindi Medium", "2017")

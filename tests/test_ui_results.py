@@ -106,6 +106,18 @@ async def test_full_search_returns_every_match_ranked_first():
 
 
 @pytest.mark.asyncio
+async def test_full_search_drops_extras_with_the_words_out_of_order():
+    show = [_doc(i, f"Breaking Bad S01E01 {i} mkv") for i in range(3)]
+    other = _doc(900, "The Bad Guys Breaking In S01E01 mkv")
+    database = _database([_CountCollection(4, show + [other])])
+    database.get_search_page = AsyncMock(
+        return_value={"results": show[:1], "next_cursor": None, "tokens": ["breaking", "bad", "s01e01"]}
+    )
+    data = await database.get_full_search_results("breaking bad s01e01")
+    assert other["_id"] not in {d["_id"] for d in data["ranked"] + data["extra"]}
+
+
+@pytest.mark.asyncio
 async def test_search_all_results_is_uncapped_and_pages_ten_at_a_time(monkeypatch):
     ranked = [_doc(i) for i in range(200)]
     extra = [_doc(1000 + i, f"Unrelated KGF Making {i}") for i in range(64)]

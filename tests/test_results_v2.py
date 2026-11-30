@@ -380,6 +380,18 @@ def test_send_all_prefers_selected_filter():
     assert all("Malayalam 720p" in p["file_name"] for p in picks)  # quality-only fallback
 
 
+def test_send_all_any_quality_prefers_1080p_over_a_2160p_under_2gb():
+    files = [
+        _f(1, "Show S01E01 English 2160p mkv", int(1.9 * GB)),
+        _f(2, "Show S01E01 English 1080p mkv", int(1.2 * GB)),
+        _f(3, "Show S01E02 English 2160p mkv", int(1.9 * GB)),
+        _f(4, "Show S01E02 English 720p mkv", 600 * MB),
+    ]
+    picks = flt._pick_episode_files(files, "show s01")
+    assert [p["_id"][-1] for p in picks] == ["2", "4"]
+    assert [p["_id"][-1] for p in flt._pick_episode_files(files, "show s01", qual="2160p")] == ["1", "3"]
+
+
 def test_send_all_caps_at_30():
     picks = flt._pick_episode_files(_season(35), "breaking bad s01")
     assert len(picks) == 30 and picks[-1]["file_name"].startswith("Breaking Bad S01E30")

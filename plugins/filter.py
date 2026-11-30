@@ -231,6 +231,9 @@ def _metadata_key(value: str) -> str:
 
 _QUALITY_LOWER = {_metadata_key(q) for q in QUALITIES}
 _LANGUAGE_LOWER = {_metadata_key(l) for l in LANGUAGES}
+_TITLE_LANGUAGE_WORDS = {
+    "tamil", "malayalam", "telugu", "kannada", "hindi", "tam", "mal", "tel", "kan", "hin",
+}
 _TECH_TOKEN_RE = re.compile(
     r"^(?:2160p|1080p|720p|480p|360p|\d+(?:\.\d+)?(?:mb|gb)|"
     r"\d{3,4}k(?:bps)?|\d(?:\.\d)?ch|"
@@ -311,6 +314,11 @@ def _display_title(filename: str) -> tuple:
     metadata_consumed = release_year_index is not None or numeric_title_only
     if numeric_title_only:
         i = 1
+    if release_year_index is not None:
+        # "Leo Tamil 2023", "Leo Tam 2023": a release language right before
+        # the year is not part of the title. English is left alone ("Johnny English").
+        while i > 1 and tokens[i - 1].lower() in _TITLE_LANGUAGE_WORDS:
+            i -= 1
 
     while release_year_index is None and not numeric_title_only and i > 0:
         if i >= 2:
@@ -1134,6 +1142,7 @@ async def _lookup_results_card(results: list, query: str | None):
 SEND_ALL_MAX = 30
 SEND_ALL_GAP_SECONDS = 1.0
 _TWO_GB = 2 * 1024**3
+_SEND_ALL_QUALITY = ("1080p", "720p")
 
 
 def _episode_key(name: str):
@@ -1196,6 +1205,9 @@ def _pick_episode_files(results: list, query: str | None, lang=None, qual=None) 
             _apply_filters(files, None, qual),
         )
         pool = next((narrowed for narrowed in candidates if narrowed), files)
+        if not qual:
+            # "Any" quality: a 1080p copy, then 720p, before a 2160p one.
+            pool = next((p for q in _SEND_ALL_QUALITY if (p := _apply_filters(pool, None, q))), pool)
         fitting = [f for f in pool if _file_size(f) <= _TWO_GB]
         picks.append(max(fitting, key=_file_size) if fitting else min(pool, key=_file_size))
     return picks
