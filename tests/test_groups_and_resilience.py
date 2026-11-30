@@ -353,3 +353,15 @@ async def test_real_no_results_is_still_cached(monkeypatch):
     data = await database.get_full_search_results("leo")
     assert not data["incomplete"]
     store.set_json.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, searched", [("/settings@MyMovieBot", False), ("/settings", False), ("leo 2023", True)])
+async def test_group_search_handler_leaves_settings_to_its_own_handler(text, searched):
+    # Both handlers sit in dispatcher group 0, where the first matching one wins.
+    from pyrogram.enums import ChatType
+    from pyrogram.types import Chat, Message
+
+    handler = group_connect.group_search.handlers[0][0]
+    message = Message(id=1, chat=Chat(id=-5, type=ChatType.SUPERGROUP), text=text)
+    assert bool(await handler.filters(SimpleNamespace(me=BOT), message)) is searched

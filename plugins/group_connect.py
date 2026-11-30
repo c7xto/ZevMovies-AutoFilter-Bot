@@ -182,7 +182,7 @@ async def auto_connect_group(client: Client, message: Message):
 # ─── Group text search ────────────────────────────────────────────────────────
 
 
-@Client.on_message(filters.group & filters.text & ~filters.command(["start", "help"]))
+@Client.on_message(filters.group & filters.text & ~filters.command(["start", "help", "settings"]))
 async def group_search(client: Client, message: Message):
     if not message.from_user:
         return
