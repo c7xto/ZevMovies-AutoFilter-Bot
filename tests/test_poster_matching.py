@@ -134,6 +134,34 @@ def test_undated_title_needs_the_only_same_title_entry_in_its_language():
     assert _pick(two_ml, "Drishyam", "", langs=["ml"]) == ("ambiguous", None)
 
 
+def test_undated_series_needs_one_clearly_known_entry():
+    def show(item_id, votes, lang="en", year="2013"):
+        return {**_tv(item_id, "Vikings", f"{year}-01-01", lang), "vote_count": votes}
+
+    known, namesake, rival = show(50, 8055), show(51, 10, "hi"), show(52, 1031, "hi")
+    for langs in ((), ("hi",), ("en", "hi", "ta")):
+        assert _pick([known], "Vikings", "", kind="tv", langs=langs) == ("ok", known)
+    for langs in ((), ("en",), ("en", "hi", "ta")):
+        assert _pick([namesake, known], "Vikings", "", kind="tv", langs=langs) == ("ok", known)
+    assert _pick([namesake, known], "Vikings", "", kind="tv", langs=["hi"]) == ("ambiguous", None)  # either
+    assert _pick([known, rival], "Vikings", "", kind="tv", langs=["en", "hi"]) == ("ambiguous", None)
+    assert _pick([known, rival], "Vikings", "", kind="tv") == ("ambiguous", None)
+    assert _pick([known, rival], "Vikings", "", kind="tv", langs=["en"]) == ("ok", known)  # one language, as before
+    assert _pick([namesake], "Vikings", "", kind="tv", langs=["en", "hi"]) == ("ambiguous", None)  # little known
+    assert _pick([known], "Vikings", "", kind="tv", langs=["hi"], need_lang=True)[0] != "ok"  # film fallback
+    film = {**_movie(53, "Vikings", "2013-01-01", "en"), "vote_count": 9000}
+    assert _pick([film], "Vikings", "", langs=["hi"])[0] != "ok"  # films keep the language rule
+    assert _pick([], "Vikings", "", kind="tv") == ("none", None)
+
+
+@pytest.mark.asyncio
+async def test_undated_series_is_looked_up_in_any_language(monkeypatch):
+    show = {**_tv(54, "Breaking Bad", "2008-01-20", "en"), "vote_count": 19218}
+    _use(monkeypatch, _Tmdb({("tv", None): [show]}))
+    card = await tmdb.lookup_card("Breaking Bad", "", "tv", ("en", "hi"))
+    assert card["id"] == 54 and card["year"] == "2008"
+
+
 def test_tv_fallback_needs_a_language_match():
     show = _tv(13, "Sathyameva", "2026-01-01", "ml")
     assert _pick([show], "Sathyameva", "2026", kind="tv", langs=["ml"], need_lang=True)[0] == "ok"

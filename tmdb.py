@@ -228,6 +228,8 @@ CARD_TTL = 24 * 3600        # a certain match
 CARD_MISS_TTL = 6 * 3600    # confirmed "no certain match": new TMDB entries show up the same day
 CARD_FAIL_TTL = 2 * 60      # outages/timeouts: retry soon, but not per page
 CARD_TIMEOUT = 3.0          # never hold DM results longer than this
+CARD_TV_VOTES = 200         # an undated series must be this well known ...
+CARD_TV_LEAD = 20           # ... and have this many times the votes of any namesake
 CARD_MAX_PAGES = 3          # a search with more pages cannot be checked completely
 # Bump the version to drop every cached entry, misses included, at once.
 _CARD_NAMESPACE = "tmdb-card-v2"
@@ -271,13 +273,14 @@ def _card_key(title, year, kind, langs):
 
 
 def _card_subject_ok(title, year, kind, langs):
-    """Lookups need a title and a 4-digit year; an undated title only with a
-    single known language (it must then be the only same-title entry in it)."""
+    """Lookups need a title and a 4-digit year. An undated film needs a single
+    known language (it must then be the only same-title entry in it); series
+    files rarely carry a year, so those are looked up and matched strictly."""
     if kind not in ("movie", "tv") or not normalize_title(card_search_text(title)):
         return False
     if re.fullmatch(r"\d{4}", str(year or "")):
         return True
-    return not year and len(set(langs or ())) == 1
+    return not year and (kind == "tv" or len(set(langs or ())) == 1)
 
 
 async def peek_card(title, year, kind="movie", langs=()):
@@ -374,6 +377,17 @@ def pick_card_match(results, want, year, kind, langs, *, need_lang=False):
             [item for item in exact if _item_year(item, kind) in (target - 1, target + 1)],
         )
     else:
+        if kind == "tv" and not need_lang and exact:
+            def votes(item):
+                return int(item.get("vote_count") or 0)
+
+            first, *rest = sorted(exact, key=votes, reverse=True)
+            known = votes(first) >= CARD_TV_VOTES and all(votes(first) >= CARD_TV_LEAD * votes(i) for i in rest)
+            local = len(langs) == 1 and any(i.get("original_language") in langs for i in rest)
+            if known and not (local and first.get("original_language") not in langs):
+                return "ok", first
+            if known or len(langs) != 1:
+                return "ambiguous", None  # dubbed copies: the languages prove nothing
         tiers, need_lang = (exact,), True
     for tier in tiers:
         if not tier:
