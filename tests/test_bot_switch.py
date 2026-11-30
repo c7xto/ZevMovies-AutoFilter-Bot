@@ -352,13 +352,17 @@ class _RemindDB:
 
 
 class _RemindClient:
-    def __init__(self, groups_with_bot=(), blocked=()):
+    def __init__(self, groups_with_bot=(), blocked=(), unsure=(), flood_on=None):
         self.sent, self.deleted, self.next_id = [], [], 100
         self.groups_with_bot, self.blocked = set(groups_with_bot), set(blocked)
+        self.unsure, self.flood_on = set(unsure), flood_on
 
     async def send_message(self, chat_id, text, **_):
         if chat_id in self.blocked:
             raise moved.UserIsBlocked()
+        if chat_id == self.flood_on:
+            self.flood_on = None
+            raise moved.FloodWait(1)
         self.next_id += 1
         self.sent.append(chat_id)
         return SimpleNamespace(id=self.next_id)
@@ -366,24 +370,68 @@ class _RemindClient:
     async def delete_messages(self, chat_id, message_id):
         self.deleted.append((chat_id, message_id))
 
-    async def get_chat_member(self, chat_id, user_id):
-        status = "ChatMemberStatus.MEMBER" if chat_id in self.groups_with_bot else "ChatMemberStatus.LEFT"
-        return SimpleNamespace(status=status)
+    async def get_chat_member(self, chat_id, user):
+        assert user == "ExampleNewBot"  # by username, never by id
+        if chat_id in self.unsure:
+            raise RuntimeError("lookup failed")
+        if chat_id not in self.groups_with_bot:
+            raise moved.UserNotParticipant()
+        return SimpleNamespace(status="ChatMemberStatus.MEMBER")
+
+
+class _NewClient:
+    def __init__(self, started=(), unsure=()):
+        self.started, self.unsure = set(started), set(unsure)
+
+    async def send_chat_action(self, user_id, action):
+        assert action == moved.ChatAction.CANCEL
+        if user_id in self.unsure:
+            raise RuntimeError("timeout")
+        if user_id not in self.started:
+            raise moved.PeerIdInvalid()
 
 
 async def _no_sleep(_):
     return None
 
 
-def test_reminders_skip_moved_chats_replace_the_last_one_and_drop_blocked():
-    db = _RemindDB(users=[1, 2, 3], groups=[-10, -20], moved={2})
-    client = _RemindClient(groups_with_bot={-20}, blocked={3})
-    state = {"last": {"1": 50, "-20": 60}}
-    summary = asyncio.run(moved.remind_round(client, db, state, "t", None, "999", sleep=_no_sleep))
-    assert client.sent == [1, -10]                  # user 2 started the new bot, group -20 added it, 3 blocked
-    assert (1, 50) in client.deleted and (-20, 60) in client.deleted
-    assert state["dead"] == [3] and "-20" not in state["last"] and state["last"]["1"] == 101
-    assert summary["moved"] == 2 and summary["sent"] == 2
-    client.sent.clear()
-    asyncio.run(moved.remind_round(client, db, state, "t", None, "999", sleep=_no_sleep))
-    assert client.sent == [1, -10]                  # blocked user is not tried again
+def _round(client, new_client, db, state, **kwargs):
+    async def mark(user_id, bot_id):
+        db._moved.add(user_id)
+
+    db.mark_bot_user = mark
+    return asyncio.run(moved.remind_round(
+        client, new_client, db, state, "t", None, NEW, "999", sleep=_no_sleep, **kwargs))
+
+
+def test_reminders_only_reach_chats_known_not_to_have_moved():
+    # 1 not moved, 2 recorded, 3 blocked, 4 started before the record existed, 5 unsure
+    db = _RemindDB(users=[1, 2, 3, 4, 5], groups=[-10, -20, -30], moved={2})
+    client = _RemindClient(groups_with_bot={-20}, blocked={3}, unsure={-30})
+    state = {"last": {"1": 50, "4": 55, "-20": 60}}
+    summary = _round(client, _NewClient(started={4}, unsure={5}), db, state)
+    assert client.sent == [1, -10]
+    assert set(client.deleted) == {(1, 50), (4, 55), (-20, 60)}
+    assert state["dead"] == [3] and state["last"] == {"1": 101, "-10": 102}
+    assert summary == {"sent": 2, "moved": 3, "unsure": 2, "dead": 1, "failed": 0}
+    assert 4 in db._moved
+
+
+def test_interrupted_reminder_round_continues_without_repeats():
+    db = _RemindDB(users=[1, 2, 3], groups=[], moved=set())
+    client, state = _RemindClient(flood_on=2), {}
+    with pytest.raises(moved.FloodWait):
+        _round(client, _NewClient(), db, state)
+    assert client.sent == [1] and state["round"] == [1]
+    _round(client, _NewClient(), db, state)
+    assert client.sent == [1, 2, 3]
+
+
+def test_reminder_dry_run_sends_and_changes_nothing():
+    db = _RemindDB(users=[1, 2], groups=[-20], moved=set())
+    client, state = _RemindClient(groups_with_bot={-20}), {"last": {"2": 9}}
+    summary = _round(client, _NewClient(started={2}), db, state, dry_run=True)
+    assert client.sent == [] and client.deleted == [] and db._moved == set()
+    assert state["last"] == {"2": 9} and state["round"] == []
+    assert summary["sent"] == 1 and summary["moved"] == 2
+    assert state["would_send"] == [1]

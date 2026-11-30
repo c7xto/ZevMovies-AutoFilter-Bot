@@ -41,7 +41,7 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
 from pyrogram import Client, filters, idle  # noqa: E402
-from pyrogram.enums import ParseMode  # noqa: E402
+from pyrogram.enums import ChatAction, ParseMode  # noqa: E402
 from pyrogram.errors import (  # noqa: E402
     ChannelPrivate,
     ChatWriteForbidden,
@@ -53,6 +53,7 @@ from pyrogram.errors import (  # noqa: E402
     UserDeactivated,
     UserDeactivatedBan,
     UserIsBlocked,
+    UserNotParticipant,
 )
 from pyrogram.handlers import MessageHandler  # noqa: E402
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions  # noqa: E402
@@ -295,15 +296,20 @@ async def _serve(token: str, runtime_dir: Path, new: NewBot) -> None:
     reminders = None
     if hours > 0:
         from database.db import db
-        from database.file_bot import current_file_bot
 
+        # A second, update-free session of the new bot asks who has started it.
+        new_token = os.getenv("BOT_TOKEN") or ""
+        new_client = build_client(new_token, runtime_dir, broadcast=True)
+        await new_client.start()
         reminders = asyncio.create_task(remind_loop(
-            client, db, runtime_dir, new, current_file_bot(), hours * 3600))
+            client, new_client, db, runtime_dir, new, str(bot_id_from_token(new_token)), hours * 3600,
+            dry_run=os.getenv("MOVED_REMIND_DRY_RUN") == "1"))
     try:
         await idle()
     finally:
         if reminders:
             reminders.cancel()
+            await new_client.stop()
         await client.stop()
 
 
@@ -318,79 +324,137 @@ async def moved_users(database, user_ids: list[int], new_bot_id: str) -> set[int
     return {doc["_id"] async for doc in found}
 
 
-async def group_has_bot(client, group_id: int, new_bot_id: str) -> bool:
+async def user_started(new_client, user_id: int) -> bool | None:
+    """Whether the new bot may write to this user; None when unsure.
+
+    Cancelling a chat action shows the user nothing, but Telegram refuses it
+    for users who never started the bot."""
     try:
-        member = await client.get_chat_member(group_id, int(new_bot_id))
-    except Exception:
+        await new_client.send_chat_action(user_id, ChatAction.CANCEL)
+        return True
+    except (PeerIdInvalid, UserIsBlocked):
         return False
-    return "LEFT" not in str(member.status).upper() and "BANNED" not in str(member.status).upper()
+    except FloodWait:
+        raise
+    except Exception as error:
+        logger.info("start check unsure error_type=%s", type(error).__name__)
+        return None
 
 
-async def remind_round(client, database, state: dict, text: str, markup, new_bot_id: str,
+async def group_has_bot(client, group_id: int, username: str) -> bool | None:
+    """Whether the new bot is in the group; None when unsure. Looked up by
+    username: the old bot's session does not know the new bot's id."""
+    try:
+        member = await client.get_chat_member(group_id, username)
+    except UserNotParticipant:
+        return False
+    except FloodWait:
+        raise
+    except Exception as error:
+        logger.info("group check unsure error_type=%s", type(error).__name__)
+        return None
+    return not any(word in str(member.status).upper() for word in ("LEFT", "BANNED"))
+
+
+async def remind_round(client, new_client, database, state: dict, text: str, markup, new: NewBot,
+                       new_bot_id: str, *, dry_run: bool = False, save=lambda: None,
                        sleep=asyncio.sleep) -> dict:
-    """One reminder to every chat that has not moved; the previous reminder in
-    that chat is deleted first, so each chat shows only the latest one."""
+    """One reminder to every chat known not to have moved; unsure chats are
+    left alone. The previous reminder is deleted first. ``state`` is saved
+    after every chat, so an interrupted round continues where it stopped."""
     users, groups = await collect_recipients(database)
-    dead = set(state.setdefault("dead", []))
+    dead = state.setdefault("dead", [])
     last = state.setdefault("last", {})
-    done = await moved_users(database, users, new_bot_id) if new_bot_id else set()
-    summary = {"sent": 0, "moved": len(done), "skipped_dead": 0, "failed": 0}
-    for chat_id in users + groups:
+    handled = state.setdefault("round", [])
+    known = await moved_users(database, users, new_bot_id)
+    group_ids = set(groups)
+    summary = {"sent": 0, "moved": 0, "unsure": 0, "dead": 0, "failed": 0}
+
+    async def handle(chat_id: int) -> str:
         if chat_id in dead:
-            summary["skipped_dead"] += 1
-            continue
-        if chat_id in done or (chat_id in groups and await group_has_bot(client, chat_id, new_bot_id)):
-            if chat_id not in done:
-                summary["moved"] += 1
-            previous = last.pop(str(chat_id), None)
-            if previous:
-                try:
-                    await client.delete_messages(chat_id, previous)
-                except Exception:
-                    pass
-            continue
-        previous = last.get(str(chat_id))
+            return "dead"
+        if chat_id in known:
+            has_moved = True
+        elif chat_id in group_ids:
+            has_moved = await group_has_bot(client, chat_id, new.username)
+        else:
+            has_moved = await user_started(new_client, chat_id)
+        if has_moved is None:
+            return "unsure"
+        if dry_run:
+            if not has_moved:
+                state.setdefault("would_send", []).append(chat_id)
+            return "moved" if has_moved else "sent"
+        if has_moved and chat_id not in group_ids and chat_id not in known:
+            await database.mark_bot_user(chat_id, new_bot_id)
+        previous = last.pop(str(chat_id), None)
         if previous:
             try:
                 await client.delete_messages(chat_id, previous)
             except Exception:
-                pass
+                pass  # already gone
+        if has_moved:
+            return "moved"
         try:
             sent = await client.send_message(chat_id, text, parse_mode=ParseMode.HTML,
                                              reply_markup=markup, link_preview_options=NO_PREVIEW)
-            last[str(chat_id)] = sent.id
-            summary["sent"] += 1
-        except FloodWait as wait:
-            await sleep(float(wait.value or 1) + 1)
-            summary["failed"] += 1
         except (*BLOCKED_ERRORS, PeerIdInvalid):
-            dead.add(chat_id)
-            last.pop(str(chat_id), None)
+            dead.append(chat_id)
+            return "dead"
+        last[str(chat_id)] = sent.id
+        return "sent"
+
+    for chat_id in users + groups:
+        if chat_id in handled and not dry_run:
+            continue
+        try:
+            outcome = await handle(chat_id)
+        except FloodWait as wait:
+            # Back off and stop; the retry picks up from this chat.
+            save()
+            await sleep(float(wait.value or 1) + 1)
+            raise
         except Exception as error:
             logger.info("reminder failed error_type=%s", type(error).__name__)
-            summary["failed"] += 1
+            outcome = "failed"
+        summary[outcome] += 1
+        if not dry_run:
+            handled.append(chat_id)
+            save()
         await sleep(1.0)
-    state["dead"] = sorted(dead)
     return summary
 
 
-async def remind_loop(client, database, runtime_dir: Path, new: NewBot, new_bot_id: str,
-                      interval: float, sleep=asyncio.sleep) -> None:
+async def remind_loop(client, new_client, database, runtime_dir: Path, new: NewBot, new_bot_id: str,
+                      interval: float, *, dry_run: bool = False, sleep=asyncio.sleep) -> None:
     path = Path(runtime_dir) / REMIND_STATE_FILE
     text, markup = announcement(client.me.username, new), moved_markup(new)
     while True:
         state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+        def save(state=state):
+            part = path.with_suffix(".part")
+            part.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(part, path)
+
         wait = state.get("last_round", 0) + interval - time.time()
-        if wait > 0:
+        if wait > 0 and not dry_run:
             await sleep(wait)
             continue
         try:
-            summary = await remind_round(client, database, state, text, markup, new_bot_id, sleep=sleep)
-            logger.info("moved reminder round: %s", _summary_line(summary))
+            summary = await remind_round(client, new_client, database, state, text, markup, new,
+                                         new_bot_id, dry_run=dry_run, save=save, sleep=sleep)
         except Exception as error:
-            logger.warning("moved reminder round failed error_type=%s", type(error).__name__)
-        state["last_round"] = time.time()
-        path.write_text(json.dumps(state), encoding="utf-8")
+            logger.warning("reminder round interrupted error_type=%s", type(error).__name__)
+            await sleep(300)
+            continue
+        logger.info("reminder round%s: %s", " (dry run)" if dry_run else "", _summary_line(summary))
+        if dry_run:
+            path.with_name("moved_reminders_dry.json").write_text(
+                json.dumps({"summary": summary, "would_send": state.get("would_send", [])}), encoding="utf-8")
+            return
+        state["last_round"], state["round"] = time.time(), []
+        save()
 
 
 async def _broadcast(token: str | None, runtime_dir: Path, new: NewBot | None, dry_run: bool,
