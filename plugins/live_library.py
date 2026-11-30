@@ -16,7 +16,7 @@ from database.duplicate_spool import telegram_file_identity
 from database.releases import ReleaseStore, digest
 from plugins.mobile_ui import MobileInlineKeyboardMarkup
 from plugins import ui_text
-from plugins.release_identity import parse_release
+from plugins.release_identity import fallback_metadata, parse_release, release_search_title
 from plugins.telegram_retry import INTERACTIVE_RETRY, telegram_call
 from tmdb import release_metadata
 
@@ -257,7 +257,10 @@ async def resolve_candidate(candidate, persistence, destination):
             persistence.candidates, candidate, {"state": "review", "error": "TitleOrSeasonMissing"}
         )
         return
+    parsed["title"] = release_search_title(parsed["title"])
     metadata = await release_metadata(parsed, confirmed_id=(chosen or {}).get("confirmed_id"))
+    if metadata is None:
+        metadata = fallback_metadata(parsed)  # post it without a poster
     if metadata is None:
         await persistence.finish(
             persistence.candidates, candidate, {"state": "review", "error": "AmbiguousMetadata"}

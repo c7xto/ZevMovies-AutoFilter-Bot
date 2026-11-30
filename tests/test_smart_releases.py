@@ -22,7 +22,9 @@ from pyrogram.enums import ChatType
 from pyrogram.errors import FloodWait, MessageNotModified
 
 from database.releases import ReleaseStore
-from plugins.release_identity import parse_release, choose_match, render_release
+from plugins.release_identity import (
+    choose_match, fallback_metadata, parse_release, release_search_title, render_release,
+)
 from plugins import live_library as live
 import tmdb
 
@@ -372,6 +374,27 @@ async def test_mongo_unchanged_caption_does_not_edit(mongo_store):
     client.edit_message_text.assert_not_awaited()
 
 
+def test_matching_accepts_punctuation_longer_titles_and_language():
+    apostrophe = [{"id": 1, "title": "Anna's Long Road", "release_date": "2022-01-01"}]
+    assert choose_match(parse_release("Annas Long Road 2022 1080p.mkv"), apostrophe)["id"] == 1
+    longer = [{"id": 2, "title": "House Number Nine: The Return", "release_date": "2026-01-01"}]
+    assert choose_match(parse_release("House Number Nine 2026 1080p.mkv"), longer)["id"] == 2
+    assert choose_match(parse_release("House Number Nine 2025 1080p.mkv"), longer) is None
+    short = [{"id": 3, "title": "Life of Others", "release_date": "2026-01-01"}]
+    assert choose_match(parse_release("Life 2026 1080p.mkv"), short) is None
+    same = [{"id": 4, "title": "#Orbit", "release_date": "2026-01-01", "original_language": "te"},
+            {"id": 5, "title": "Orbit", "release_date": "2026-02-01", "original_language": "kn"}]
+    assert choose_match(parse_release("Orbit 2026 Kannada 720p.mkv"), same)["id"] == 5
+    assert choose_match(parse_release("Orbit 2026 720p.mkv"), same) is None
+
+
+def test_search_title_and_fallback_rules():
+    assert release_search_title("Some Film Extended English 1080p BD Rip D") == "Some Film"
+    assert release_search_title("Johnny English") == "Johnny English"
+    assert fallback_metadata(parse_release("Some Show S01E02 Name.mkv"))["title"] == "Some Show"
+    assert fallback_metadata(parse_release("qq signin.mkv")) is None
+
+
 async def test_mongo_stale_claim_cannot_send(mongo_store):
     await add_variant(mongo_store, 1)
     old_job = await due_post(mongo_store)
@@ -402,7 +425,24 @@ async def test_mongo_metadata_outage_keeps_candidate_pending(mongo_store, monkey
     assert await mongo_store.posts.count_documents({}) == 0
 
 
-async def test_mongo_ambiguous_metadata_waits_for_admin(mongo_store, monkeypatch):
+async def test_mongo_vague_name_without_metadata_waits_for_admin(mongo_store, monkeypatch):
+    await mongo_store.enqueue_candidate(
+        {"received": time.time()},
+        parse_release("qq signin.mkv"),
+        {
+            "file_key": "u",
+            "movie_id": str(ObjectId()),
+            "shard": 0,
+        },
+    )
+    candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
+    monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
+    await live.resolve_candidate(candidate, mongo_store, -100123)
+    assert (await mongo_store.candidates.find_one({}))["state"] == "review"
+    assert await mongo_store.posts.count_documents({}) == 0
+
+
+async def test_mongo_title_without_metadata_is_posted_without_a_poster(mongo_store, monkeypatch):
     await mongo_store.enqueue_candidate(
         {"received": time.time()},
         parse_release("Life 2026.mkv"),
@@ -415,8 +455,36 @@ async def test_mongo_ambiguous_metadata_waits_for_admin(mongo_store, monkeypatch
     candidate = await mongo_store.claim(mongo_store.candidates, ["pending"])
     monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
     await live.resolve_candidate(candidate, mongo_store, -100123)
-    assert (await mongo_store.candidates.find_one({}))["state"] == "review"
-    assert await mongo_store.posts.count_documents({}) == 0
+    assert (await mongo_store.candidates.find_one({}))["state"] == "resolved"
+    post = await mongo_store.posts.find_one({})
+    assert post["metadata"]["title"] == "Life" and post["metadata"]["poster"] is None
+    await mongo_store.posts.update_many({}, {"$set": {"due": 0}})
+    job = await mongo_store.claim(mongo_store.posts, ["pending"])
+    client = client_mock()
+    await live.publish_release(client, job, mongo_store)
+    client.send_message.assert_awaited_once()
+
+
+async def _resolve(monkeypatch, name):
+    persistence = SimpleNamespace(
+        candidates=SimpleNamespace(find_one=AsyncMock(return_value=None)), finish=AsyncMock(), attach=AsyncMock())
+    monkeypatch.setattr(live, "release_metadata", AsyncMock(return_value=None))
+    parsed = parse_release(name)
+    await live.resolve_candidate({"identity": parsed["identity"], "parsed": parsed}, persistence, -100123)
+    return persistence
+
+
+@pytest.mark.asyncio
+async def test_unmatched_title_is_attached_for_posting_but_vague_name_is_not(monkeypatch):
+    posted = await _resolve(monkeypatch, "Some Show S01E02 Name.mkv")
+    _, metadata, destination = posted.attach.await_args.args
+    assert metadata["title"] == "Some Show" and metadata["poster"] is None and destination == -100123
+    posted.finish.assert_not_awaited()
+    vague = await _resolve(monkeypatch, "qq signin.mkv")
+    vague.attach.assert_not_awaited()
+    assert vague.finish.await_args.args[2]["state"] == "review"
+    caption = live.release_caption({"metadata": metadata, "season": 1}, {"languages": [], "qualities": []})
+    assert caption.startswith("🎬") and "None" not in caption
 
 
 class MetadataResponse:

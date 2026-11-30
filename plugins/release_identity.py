@@ -10,6 +10,42 @@ def title_key(title):
     return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", title).casefold().replace("_", " ")))
 
 
+def _match_key(title):
+    """title_key with apostrophes closed up: "Dahl's" and "Dahls" are the same."""
+    return title_key(re.sub(r"['\u2018\u2019`]", "", str(title or "")))
+
+
+def release_search_title(title):
+    """Drop release tags left behind a title ("Name Extended English 1080p BD Rip")."""
+    from plugins.filter import LANGUAGES
+
+    head = re.split(r"\s+\d{3,4}p\b", title, maxsplit=1, flags=re.I)[0]
+    if head == title:
+        return title
+    tags = {"extended", "uncut", "remastered", *(lang.casefold() for lang in LANGUAGES)}
+    words = head.split()
+    while len(words) > 1 and words[-1].casefold() in tags:
+        words.pop()
+    return " ".join(words)
+
+
+def fallback_metadata(parsed):
+    """A poster-less post for a title TMDB cannot settle, or None for names too
+    vague to announce (no year, and no season with an episode)."""
+    if not parsed["year"] and not (parsed["season"] is not None and parsed["episodes"]):
+        return None
+    return {
+        "id": "file-" + parsed["identity"],
+        "kind": parsed["kind"],
+        "title": parsed["title"],
+        "year": parsed["year"],
+        "poster": None,
+        "overview": "",
+        "genres": [],
+        "rating": 0.0,
+    }
+
+
 def parse_release(filename):
     # Reuse the listing parser instead of maintaining another junk-word list.
     from plugins.filter import _display_title, _PROMO_RE, LANGUAGES, QUALITIES
@@ -52,25 +88,34 @@ def parse_release(filename):
 
 
 def choose_match(parsed, results):
-    """Only a unique exact normalized title/year match is automatic.
+    """One certain TMDB row, or None.
 
+    Exact normalized titles first; several are told apart only by the file's
+    languages. Otherwise a single longer title that starts with the whole file
+    title ("Name" -> "Name - AK47"), for dated films of three words or more.
     For television, a filename year can describe a season rather than the
-    premiere. It therefore cannot safely select between same-name shows.
+    premiere, so it cannot select between same-name shows.
     """
-    matches = []
+    from tmdb import LANGUAGE_CODES
+
+    key = _match_key(parsed["title"])
+    dated_film = parsed["kind"] == "movie" and parsed["year"]
+    exact, longer = [], []
     for row in results:
-        names = [
-            row.get("title", ""),
-            row.get("original_title", ""),
-            row.get("name", ""),
-            row.get("original_name", ""),
-        ]
-        if title_key(parsed["title"]) not in {title_key(name) for name in names if name}:
+        if dated_film and str(row.get("release_date", ""))[:4] != parsed["year"]:
             continue
-        if parsed["kind"] == "movie" and parsed["year"]:
-            if str(row.get("release_date", ""))[:4] != parsed["year"]:
-                continue
-        matches.append(row)
+        names = {
+            _match_key(row.get(field)) for field in ("title", "original_title", "name", "original_name")
+        }
+        if key in names:
+            exact.append(row)
+        elif dated_film and len(key.split()) >= 3 and any(n.startswith(key + " ") for n in names):
+            longer.append(row)
+    if len(exact) > 1:
+        codes = {LANGUAGE_CODES[lang] for lang in parsed["languages"] if lang in LANGUAGE_CODES}
+        exact = [row for row in exact if row.get("original_language") in codes]
+        return exact[0] if len(exact) == 1 else None
+    matches = exact or longer
     return matches[0] if len(matches) == 1 else None
 
 
