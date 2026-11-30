@@ -18,7 +18,7 @@ from plugins.filter import (  # noqa: E402
     extract_attributes,
 )
 from plugins.search_indicator import _select_search_sticker  # noqa: E402
-from plugins.start import _build_start_ui  # noqa: E402
+from plugins.start import CREDIT_CHANNEL_LABEL, _build_start_ui  # noqa: E402
 from plugins import ui_text as u  # noqa: E402
 from plugins.group_connect import _build_group_buttons  # noqa: E402
 from plugins.mobile_ui import display_width  # noqa: E402
@@ -43,6 +43,7 @@ def test_home_screen_uses_live_count_and_clean_button_order():
     assert [[button.text for button in row] for row in markup.inline_keyboard] == [
         [u.BTN_SEARCH_GUIDE, "🌐 മലയാളം"],
         [u.BTN_NEW_RELEASES, u.BTN_REQUEST_GROUP],
+        [CREDIT_CHANNEL_LABEL],
         [u.BTN_ADD_TO_GROUP],
     ]
 

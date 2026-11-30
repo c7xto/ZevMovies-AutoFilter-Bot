@@ -9,6 +9,7 @@ from database.db import db
 from plugins.state import get_state
 from plugins.callbacks import answer_callback_safely
 from plugins.admin_ui import GROUPS, back_btn, screen
+from plugins.group_settings import forget_group_options
 from plugins.ui_helpers import begin_prompt, delete_prompt_input, finish_prompt, restore_prompt
 from utils import ADMIN_ID, _html
 
@@ -81,12 +82,15 @@ async def _settings_view(group_id):
     auto_del_label = f"{max(1, int(auto_del) // 60)} min override" if auto_del else "Global default"
     whitelisted = group.get("whitelisted", False)
     banned = group.get("banned", False)
+    channel = settings.get("gate_channel")
+    channel_label = f"{channel.get('title')} ({channel.get('id')})" if channel else "None"
     text = (
         f"⚙️ **Settings for:** {group.get('title', 'Unknown')}\n"
         f"🆔 `{group_id}`\n\n"
         f"🚫 Banned: `{banned}`\n"
         f"✅ Whitelisted: `{whitelisted}`\n"
         f"⏱ Auto-delete: `{auto_del_label}`\n"
+        f"📢 Join channel: `{channel_label}`\n"
         f"🔍 Total searches: `{group.get('search_count', 0)}`"
     )
     access_button = (
@@ -104,6 +108,11 @@ async def _settings_view(group_id):
                 access_button,
             ],
             [InlineKeyboardButton("⏱ Auto-Delete Override", callback_data=f"gm_set_autodel#{group_id}")],
+            *(
+                [[InlineKeyboardButton("✕ Clear join channel", callback_data=f"gm_gate_clear#{group_id}")]]
+                if channel
+                else []
+            ),
             [back_btn(_LIST, "Manage groups")],
         ]
     )
@@ -163,6 +172,17 @@ async def gm_unban_confirm(client: Client, callback: CallbackQuery):
     if group_id is not None:
         await db.unban_group(group_id)
     await _show_settings(callback, group_id, "✅ Group unbanned")
+
+
+@Client.on_callback_query(filters.regex(r"^gm_gate_clear#") & filters.user(ADMIN_ID))
+async def gm_gate_clear(client: Client, callback: CallbackQuery):
+    group_id = _group_id(callback)
+    if group_id is None:
+        return await answer_callback_safely(callback, "❌ Malformed callback.", show_alert=True)
+    await answer_callback_safely(callback)
+    await db.update_group(group_id, {"settings.gate_channel": None})
+    forget_group_options(group_id)
+    await _show_settings(callback, group_id, "✅ Join channel cleared")
 
 
 @Client.on_callback_query(filters.regex(r"^gm_set_autodel#") & filters.user(ADMIN_ID))

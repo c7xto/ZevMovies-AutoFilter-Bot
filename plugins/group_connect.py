@@ -54,10 +54,13 @@ def _spawn_group_task(coroutine, key):
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
-def _file_url_button(file_doc, bot_username, delete_seconds=None):
-    """Plain URL button: opens the bot's private delivery flow directly."""
+def _file_url_button(file_doc, bot_username, delete_seconds=None, group_id=None):
+    """Plain URL button: opens the bot's private delivery flow directly.
+    ``group_id`` tells that flow which group's own join channel to require."""
     delete_value = int(delete_seconds) if delete_seconds else 0
     suffix = f"_d{delete_value}" if delete_value else ""
+    if group_id is not None:
+        suffix += f"_g{int(group_id)}"
     return InlineKeyboardButton(
         _file_button_label(file_doc),
         url=f"https://t.me/{bot_username}?start=file_{file_doc['_id']}{suffix}",
@@ -72,9 +75,12 @@ def _build_group_buttons(
     total,
     total_pages,
     delete_seconds=None,
+    group_id=None,
 ):
     """Same rows as private search; file buttons are direct DM deep links."""
-    buttons = [[_file_url_button(file_doc, client_username, delete_seconds)] for file_doc in page_files]
+    buttons = [
+        [_file_url_button(file_doc, client_username, delete_seconds, group_id)] for file_doc in page_files
+    ]
     nav = _nav_row("grppage", session_id, page, total_pages)
     if nav:
         buttons.append(nav)
@@ -372,6 +378,7 @@ async def group_search(client: Client, message: Message):
         total,
         total_pages,
         delete_seconds=_del_secs,
+        group_id=message.chat.id,
     )
     # Raw markup: the [Back] [x / y] [Next] row must stay on one line.
     markup = results_markup(buttons)
@@ -402,7 +409,7 @@ async def group_search(client: Client, message: Message):
         # Retry with file rows only, avoiding pagination/session controls.
         logger.exception("Full group result-card send failed for %r: %s", query, exc)
         compact_buttons = [
-            [_file_url_button(file_doc, client.me.username, _del_secs)]
+            [_file_url_button(file_doc, client.me.username, _del_secs, message.chat.id)]
             for file_doc in page_files
         ]
         try:
@@ -484,6 +491,7 @@ async def handle_group_pagination(client: Client, callback: CallbackQuery):
         total,
         total_pages,
         delete_seconds=data.get("auto_delete_time"),
+        group_id=callback.message.chat.id,
     )
     markup = results_markup(buttons)
 

@@ -1,4 +1,5 @@
 import os
+import re
 import logging
 import urllib.parse
 import time
@@ -111,6 +112,14 @@ def _lang_button(lang: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(f"🌐 {LANG_NAMES[next_lang]}", callback_data=f"toggle_lang#{next_lang}")
 
 
+# Author credit — Zev Movies. This button is always shown on the home screen
+# and cannot be changed from the admin panel. If you deploy this open-source
+# bot, please keep it (see the README "Credits" note); it links to the
+# project's own channel, which is how the author gets a little visibility.
+CREDIT_CHANNEL_URL = "https://t.me/zevmoviesupdates"
+CREDIT_CHANNEL_LABEL = "📢 Zev Movies"
+
+
 def _build_start_ui(
     config,
     mention,
@@ -176,6 +185,8 @@ def _build_start_ui(
         discovery_row.append(InlineKeyboardButton(ui_text.BTN_REQUEST_GROUP, url=group_link))
     if discovery_row:
         buttons.append(discovery_row)
+    # Permanent author credit (not configurable); always shown.
+    buttons.append([InlineKeyboardButton(CREDIT_CHANNEL_LABEL, url=CREDIT_CHANNEL_URL)])
     if webapp_url:
         buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, callback_data=WEBAPP_OPEN_CALLBACK)])
     buttons.append(
@@ -282,10 +293,18 @@ async def _execute_search(client, status_msg, query: str, config: dict, user_id=
     return await route_menu(client, status_msg, session_id, 0)
 
 
-async def _handle_file_link(client, message, file_obj_id: str, delete_seconds_override=None):
+def parse_file_payload(file_payload: str):
+    """``<obj_id>[_d<seconds>][_g<group id>]`` -> (file id, delete seconds, group id)."""
+    match = re.fullmatch(r"(.*?)(?:_d(\d+))?(?:_g(-?\d+))?", file_payload)
+    seconds, group_id = match[2], match[3]
+    return match[1], int(seconds) if seconds else None, int(group_id) if group_id else None
+
+
+async def _handle_file_link(client, message, file_obj_id: str, delete_seconds_override=None, group_id=None):
     """Deep-link payload: file_<obj_id> — direct file delivery (mainly the
     group-search "Open in PM" buttons), gated by the same unified
-    Verification Gates check as the in-DM sendfile# button."""
+    Verification Gates check as the in-DM sendfile# button. ``group_id`` is
+    the group the result came from; its own join channel is required too."""
     if not (await enforce_user_action(message, "file_delivery")).allowed:
         return
     file_data = await db.get_file(file_obj_id)
@@ -296,7 +315,7 @@ async def _handle_file_link(client, message, file_obj_id: str, delete_seconds_ov
 
     from plugins.req_fsub import check_verification_gates
 
-    if not await check_verification_gates(client, message, file_obj_id):
+    if not await check_verification_gates(client, message, file_obj_id, group_id):
         return
 
     access = await enforce_user_action(message, "file_delivery")
@@ -440,18 +459,13 @@ async def start_handler(client: Client, message: Message):
                                          first_name=message.from_user.first_name,
                                          release_key=key)
         elif payload.startswith("file_"):
-            file_payload = payload.split("file_", 1)[1]
-            delete_override = None
-            if "_d" in file_payload:
-                candidate, marker, raw_seconds = file_payload.rpartition("_d")
-                if marker and raw_seconds.isdigit():
-                    file_payload = candidate
-                    delete_override = int(raw_seconds)
+            file_payload, delete_override, group_id = parse_file_payload(payload.split("file_", 1)[1])
             return await _handle_file_link(
                 client,
                 message,
                 file_payload,
                 delete_seconds_override=delete_override,
+                group_id=group_id,
             )
         elif payload.startswith("req_"):
             return await _handle_request_link(message, payload.split("req_", 1)[1])

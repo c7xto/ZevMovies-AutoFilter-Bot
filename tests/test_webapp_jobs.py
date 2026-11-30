@@ -358,17 +358,17 @@ def test_start_button_only_in_private_with_url():
     assert _private_webapp_url({"webapp_url": url, "webapp_enabled": False}, private) is None
 
     _, plain = _build_start_ui({}, "M", 10, "Bot", "https://t.me/u", "https://t.me/g")
-    assert [len(r) for r in plain.inline_keyboard] == [2, 2, 1]
+    assert [len(r) for r in plain.inline_keyboard] == [2, 2, 1, 1]  # +permanent credit row
     assert not any(getattr(b, "web_app", None) for row in plain.inline_keyboard for b in row)
 
     _, with_app = _build_start_ui({}, "M", 10, "Bot", "https://t.me/u", "https://t.me/g", webapp_url=url)
     rows = with_app.inline_keyboard
-    assert [len(r) for r in rows] == [2, 2, 1, 1]
+    assert [len(r) for r in rows] == [2, 2, 1, 1, 1]  # credit row before the webapp row
     # A callback, never a web_app button: the start message must not keep a URL
     # that dies when the quick tunnel restarts.
-    assert rows[2][0].text == "🎬 Browse movies" and rows[2][0].callback_data == "webapp_open"
+    assert rows[3][0].text == "🎬 Browse movies" and rows[3][0].callback_data == "webapp_open"
     assert not any(getattr(b, "web_app", None) for row in rows for b in row)
-    assert "startgroup" in rows[3][0].url
+    assert "startgroup" in rows[4][0].url
 
 
 async def test_browse_movies_answers_with_the_current_url(monkeypatch):

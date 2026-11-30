@@ -27,6 +27,7 @@ plus the unified Verification Gates entry point that enforces both of them
 
 import logging
 import asyncio
+import re
 import time
 
 from pyrogram.errors import InviteHashEmpty, InviteHashExpired, InviteHashInvalid
@@ -42,7 +43,8 @@ from plugins import ui_text
 from plugins.access_policy import authorize_user_action, enforce_user_action
 from plugins.callbacks import answer_callback_safely
 from plugins.workload import interactive_slot, record_workload_metric
-from plugins.access_gates import GRACE_SECONDS, channel_key, get_access_gates
+from plugins.access_gates import GRACE_SECONDS, channel_key, get_access_gates, group_gate
+from plugins.group_settings import forget_group_options, get_group_options
 from verification import (
     VerificationResult,
     VerificationStatus,
@@ -56,6 +58,17 @@ _MEMORY_GATE_CACHE_MAX = 10_000
 _VERIFICATION_IO_TIMEOUT = 2.0
 SEND_ALL_PREFIX = "sendall_"
 WEBAPP_JOB_PREFIX = "webapp_"  # plugins/webapp_jobs.py WAITING_PREFIX
+_GROUP_TOKEN = re.compile(r"([0-9a-fA-F]{24})_g(-?\d+)")
+
+
+def group_token(file_obj_id: str, group_id=None) -> str:
+    """The file a join prompt waits for, plus the group whose search it came from."""
+    return f"{file_obj_id}_g{int(group_id)}" if group_id is not None else file_obj_id
+
+
+def split_group_token(token: str) -> tuple[str, int | None]:
+    match = _GROUP_TOKEN.fullmatch(str(token))
+    return (match[1], int(match[2])) if match else (token, None)
 
 
 @dataclass(frozen=True)
@@ -164,6 +177,11 @@ async def _get_link(client, entry) -> str | None:
                     update = db.update_two_stage_channel_link(channel_id, link.invite_link)
                 elif source == "request_fsub":
                     update = db.update_req_fsub_link(channel_id, link.invite_link)
+                elif source == "group_gate":
+                    update = db.update_group(
+                        entry["group_id"], {"settings.gate_channel.link": link.invite_link}
+                    )
+                    forget_group_options(entry["group_id"])
                 elif gate_key:
                     update = db.update_access_gate_link(gate_key, link.invite_link)
                 else:
@@ -190,6 +208,7 @@ async def _deliver_file(client, chat_id, user_id: int, file_obj_id: str):
 
     ``sendall_<session>`` (from Send all) sends that whole season batch;
     ``webapp_<job>`` (mini app Send) sends that job's files."""
+    file_obj_id = split_group_token(file_obj_id)[0]
     if file_obj_id.startswith(WEBAPP_JOB_PREFIX):
         from plugins.webapp_jobs import deliver_waiting_job
 
@@ -264,8 +283,11 @@ async def _pending_request_channels(user_id: int, gates) -> set[str]:
         return set()
 
 
-async def _collect_outstanding_gates(client, user_id: int):
-    """Evaluate canonical gates with bounded cache reads and a grace window."""
+async def _collect_outstanding_gates(client, user_id: int, group_id=None):
+    """Evaluate canonical gates with bounded cache reads and a grace window.
+
+    ``group_id`` is the group whose search result is being delivered: that
+    group's own join channel is required too, for this delivery only."""
     try:
         config = await asyncio.wait_for(db.get_config(), timeout=2.0)
     except Exception as exc:
@@ -276,6 +298,19 @@ async def _collect_outstanding_gates(client, user_id: int):
         return _gate_evaluation(VerificationResult.indeterminate("config_unavailable"))
 
     gates = get_access_gates(config)
+    if group_id is not None:
+        try:
+            options = await asyncio.wait_for(get_group_options(group_id), timeout=2.0)
+        except Exception as exc:
+            logger.warning(
+                "verification_indeterminate gate=group_gate error_type=%s",
+                type(exc).__name__,
+            )
+            return _gate_evaluation(VerificationResult.indeterminate("group_gate_unavailable"))
+        extra = group_gate(group_id, options["gate_channel"])
+        known = {channel_key(gate.get("id")) for gate in gates}
+        if extra and channel_key(extra["id"]) not in known:
+            gates = [*gates, extra]
     if not gates:
         return _gate_evaluation(VerificationResult.allow("no_access_gates"))
     if any(not gate.get("id") for gate in gates):
@@ -501,8 +536,12 @@ def _retry_markup(file_obj_id: str) -> InlineKeyboardMarkup:
     )
 
 
-async def check_verification_gates(client, event, file_obj_id: str) -> bool:
+async def check_verification_gates(client, event, file_obj_id: str, group_id=None) -> bool:
     """Entry point called right before a file would be delivered.
+
+    ``group_id`` (a group search result opened in PM) adds that group's own
+    join channel; it travels with the file in the prompt's buttons and the
+    waiting-file record, so every later re-check requires it as well.
 
     Returns True  → deliver the file now (nothing outstanding).
     Returns False → the combined join screen was shown; delivery happens
@@ -516,7 +555,8 @@ async def check_verification_gates(client, event, file_obj_id: str) -> bool:
         return True
 
     async with interactive_slot("verification"):
-        evaluation = await _collect_outstanding_gates(client, user.id)
+        evaluation = await _collect_outstanding_gates(client, user.id, group_id)
+    file_obj_id = group_token(file_obj_id, group_id)
     gate_result, missing = evaluation.result, evaluation.missing
     if gate_result.status is VerificationStatus.INDETERMINATE:
         message = verification_unavailable_message(gate_result)
@@ -587,7 +627,9 @@ async def vgate_check_callback(client: Client, callback: CallbackQuery):
     user_id = callback.from_user.id
 
     async with interactive_slot("verification_callback"):
-        evaluation = await _collect_outstanding_gates(client, user_id)
+        evaluation = await _collect_outstanding_gates(
+            client, user_id, split_group_token(file_obj_id)[1]
+        )
     gate_result, missing = evaluation.result, evaluation.missing
     if gate_result.status is VerificationStatus.INDETERMINATE:
         try:

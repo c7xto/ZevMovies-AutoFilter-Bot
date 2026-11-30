@@ -212,6 +212,15 @@ def new_gate(channel_id, link, title, mode: str) -> dict:
     )
 
 
+def group_gate(group_id, channel) -> dict | None:
+    """A group's own join channel (``settings.gate_channel``) as an access gate."""
+    if not isinstance(channel, dict) or not channel.get("id"):
+        return None
+    mode = "timed" if channel.get("join_request") else "required"
+    gate = new_gate(channel["id"], channel.get("link"), channel.get("title"), mode)
+    return {**gate, "source": "group_gate", "group_id": group_id}
+
+
 def add_gate(gates: list[dict], gate: dict) -> list[dict]:
     identity = channel_key(gate["id"])
     if any(channel_key(item.get("id")) == identity for item in gates):

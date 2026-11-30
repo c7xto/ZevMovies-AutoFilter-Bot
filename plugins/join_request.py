@@ -44,6 +44,16 @@ def _request_gate_channel(config: dict, chat) -> str | None:
     return None
 
 
+async def _group_request_channel(chat) -> str | None:
+    """channel_key when a group uses this chat as its request-to-join channel."""
+    try:
+        if await asyncio.wait_for(db.is_group_request_channel(chat.id), timeout=2.0):
+            return channel_key(chat.id)
+    except Exception as exc:
+        logger.warning("join_request_group_lookup_failed error_type=%s", type(exc).__name__)
+    return None
+
+
 async def _wait_until_ready(timeout: float = READY_WAIT_SECONDS) -> bool:
     deadline = time.monotonic() + timeout
     while not readiness.is_ready():
@@ -75,7 +85,9 @@ async def deliver_waiting_file(client, user_id: int) -> bool:
     if not waiting:
         return False
     async with interactive_slot("verification_join_request"):
-        evaluation = await req_fsub._collect_outstanding_gates(client, user_id)
+        evaluation = await req_fsub._collect_outstanding_gates(
+            client, user_id, req_fsub.split_group_token(waiting["file_obj_id"])[1]
+        )
     if evaluation.result.status is not VerificationStatus.PASS:
         return False  # other channels still missing; the prompt stays
     claimed = await join_requests.claim_waiting(
@@ -102,7 +114,7 @@ async def on_chat_join_request(client: Client, request: ChatJoinRequest):
     except Exception as exc:
         logger.warning("join_request_config_unavailable error_type=%s", type(exc).__name__)
         return
-    channel = _request_gate_channel(config, request.chat)
+    channel = _request_gate_channel(config, request.chat) or await _group_request_channel(request.chat)
     if channel is None:
         return  # not a configured request-to-join gate
     if not await _record_with_retry(user.id, channel):

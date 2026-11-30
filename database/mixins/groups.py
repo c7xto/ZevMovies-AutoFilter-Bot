@@ -50,6 +50,17 @@ class GroupsMixin:
             return
         await self.groups_col.update_one({"_id": group_id}, {"$set": fields}, upsert=True)
 
+    async def is_group_request_channel(self, channel_id) -> bool:
+        """True when a group uses this chat as its request-to-join channel."""
+        if self.groups_col is None:
+            return False
+        return bool(
+            await self.groups_col.find_one(
+                {"settings.gate_channel.id": channel_id, "settings.gate_channel.join_request": True},
+                {"_id": 1},
+            )
+        )
+
     async def ban_group(self, group_id):
         if self.groups_col is None:
             return

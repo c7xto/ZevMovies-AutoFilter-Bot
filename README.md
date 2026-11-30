@@ -395,6 +395,14 @@ python tools/quality.py --skip-install   # compile, Ruff, tests, dependency audi
 python tools/secret_scan.py              # no secrets before you push
 ```
 
+## 🙏 Credits
+
+Built by the **Zev Movies** project. The home screen shows a permanent
+**📢 Zev Movies** button (`plugins/start.py`) that links to the project channel.
+It is intentionally always on and not exposed in the admin panel. If you deploy
+this bot, please leave it in place as credit to the author — you are of course
+free to add your own channels and buttons alongside it.
+
 ## 📜 License
 
 Released under the [MIT License](LICENSE).
