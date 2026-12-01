@@ -300,7 +300,7 @@ async def group_search(client: Client, message: Message):
     # ── No results ────────────────────────────────────────────────────────────
     if not results:
         await remove_search_indicator(indicator)
-        should_alert = await db.log_missed_search(query)
+        should_alert = await db.log_missed_search(query, message.from_user.id)
         if should_alert:
             _spawn_group_task(
                 send_smart_log(

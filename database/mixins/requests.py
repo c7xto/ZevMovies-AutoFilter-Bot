@@ -4,9 +4,15 @@ import re
 import time
 from datetime import datetime, timezone
 
+from database.search_text import _fuzzy_query_identity, normalize_file_name, primary_search_identity
+
+# Most recent people remembered on one missed search, and told in one job.
+MAX_MISSED_SEARCHERS = 50
+MAX_MISSED_NOTICES_PER_JOB = 100
+
 
 class RequestsMixin:
-    async def log_missed_search(self, query: str):
+    async def log_missed_search(self, query: str, user_id=None):
         if self.main_db is None:
             return False
         col = self.main_db["missed_searches"]
@@ -27,11 +33,50 @@ class RequestsMixin:
         }
         if should_alert:
             update["$set"]["last_alerted"] = now
+        # Who to tell when the title arrives: only an id and a time, newest kept.
+        if user_id and not any(s.get("id") == user_id for s in (existing or {}).get("searchers", [])):
+            update["$push"] = {
+                "searchers": {"$each": [{"id": user_id, "at": now}], "$slice": -MAX_MISSED_SEARCHERS}
+            }
         try:
             await col.update_one({"_id": cleaned}, update, upsert=True)
         except Exception:
             pass
         return should_alert
+
+    async def missed_searchers_for(self, file_name, limit=MAX_MISSED_NOTICES_PER_JOB):
+        """Missed searches for this file's title that still have people to tell."""
+        if self.main_db is None:
+            return []
+        title = primary_search_identity(file_name)
+        # The _id has no punctuation; the first word only narrows the read.
+        first = re.sub(r"[^a-z0-9]", "", title.split()[0]) if title else ""
+        if not first:
+            return []
+        file_years = set(re.findall(r"\b(?:19|20)\d{2}\b", normalize_file_name(file_name)))
+        cursor = self.main_db["missed_searches"].find(
+            {"_id": {"$regex": re.escape(first)}, "searchers.0": {"$exists": True}}
+        )
+        found, left = [], max(1, int(limit))
+        async for doc in cursor:
+            wanted = doc.get("original") or doc["_id"]
+            years = set(re.findall(r"\b(?:19|20)\d{2}\b", wanted))
+            if _fuzzy_query_identity(wanted) != title or (years and file_years and not years & file_years):
+                continue
+            user_ids = list(dict.fromkeys(s["id"] for s in doc.get("searchers", []) if s.get("id")))[:left]
+            if user_ids:
+                found.append({"key": doc["_id"], "query": wanted, "user_ids": user_ids})
+                left -= len(user_ids)
+            if left <= 0:
+                break
+        return found
+
+    async def forget_missed_searcher(self, query_id: str, user_id):
+        if self.main_db is None:
+            return
+        await self.main_db["missed_searches"].update_one(
+            {"_id": query_id}, {"$pull": {"searchers": {"id": user_id}}}
+        )
 
     async def get_top_missed(self, limit=15):
         if self.main_db is None:

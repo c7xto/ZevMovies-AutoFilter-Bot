@@ -1509,7 +1509,7 @@ async def auto_filter(client: Client, message: Message, manual_query=None):
         google_url = f"https://www.google.com/search?q={quote(query)}"
         safe_query = query[:40]
 
-        should_alert = await db.log_missed_search(query)
+        should_alert = await db.log_missed_search(query, user_id)
         if should_alert:
             try:
                 supervisor.spawn(

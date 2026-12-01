@@ -25,6 +25,9 @@ from tmdb import release_metadata
 
 logger = logging.getLogger(__name__)
 
+# Files of one title arrive in a batch; people are told once, after it.
+REQUEST_NOTICE_DELAY_SECONDS = 180
+
 
 def store():
     if db.operations_db is None:
@@ -140,7 +143,7 @@ async def ingest_receipt(receipt, persistence):
             },
         )
         # Keep existing user-request fulfilment, independently of public posts.
-        job = await db.enqueue_request_fulfillment(media["file_name"])
+        job = await db.enqueue_request_fulfillment(media["file_name"], REQUEST_NOTICE_DELAY_SECONDS)
         if job is None:
             raise RuntimeError("Request notification queue is full")
     result = await persistence.finish(
