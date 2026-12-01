@@ -135,9 +135,8 @@ def _build_start_ui(
     """Shared welcome UI builder — used by /start and start_home callback.
 
     ``webapp_url`` (private chats only) adds a full-width Browse movies
-    button. It is a callback, not a web_app button: a web_app button keeps the
-    URL it was sent with, and the quick-tunnel URL changes on every restart.
-    The callback answers with a web_app button carrying the URL in use now."""
+    button that opens the mini app in one tap. It keeps the URL it was sent
+    with, so after a tunnel restart an old message needs a fresh /start."""
     strings = LANG_STRINGS.get(lang, LANG_STRINGS["en"])
     safe_name = _html(first_name or mention)
     # An admin-customized welcome_text is a single free-text field with no
@@ -191,7 +190,7 @@ def _build_start_ui(
         InlineKeyboardButton(ui_text.BTN_CONTACT, url=ui_text.CONTACT_URL),
     ])
     if webapp_url:
-        buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, callback_data=WEBAPP_OPEN_CALLBACK)])
+        buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, web_app=WebAppInfo(url=webapp_url))])
     buttons.append(
         [
             InlineKeyboardButton(

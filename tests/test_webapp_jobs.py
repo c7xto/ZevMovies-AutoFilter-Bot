@@ -364,10 +364,8 @@ def test_start_button_only_in_private_with_url():
     _, with_app = _build_start_ui({}, "M", 10, "Bot", "https://t.me/u", "https://t.me/g", webapp_url=url)
     rows = with_app.inline_keyboard
     assert [len(r) for r in rows] == [2, 2, 2, 1, 1]  # credit row before the webapp row
-    # A callback, never a web_app button: the start message must not keep a URL
-    # that dies when the quick tunnel restarts.
-    assert rows[3][0].text == "🎬 Browse movies" and rows[3][0].callback_data == "webapp_open"
-    assert not any(getattr(b, "web_app", None) for row in rows for b in row)
+    # One tap: Browse movies opens the mini app itself.
+    assert rows[3][0].text == "🎬 Browse movies" and rows[3][0].web_app.url == url
     assert "startgroup" in rows[4][0].url
 
 
