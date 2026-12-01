@@ -112,9 +112,10 @@ async def find_indexed_file(media):
             if document:
                 return document, index
     # Bounded fallback repairs the save-before-registry-location crash window.
+    # By file_id only: the movie shards have no index for file_unique_id.
     for index in db.readable_shard_indices():
         async with asyncio.timeout(4):
-            document = await db.file_cols[index].find_one(query, max_time_ms=3000)
+            document = await db.file_cols[index].find_one({"file_id": media["file_id"]}, max_time_ms=3000)
         if document:
             return document, index
     raise RuntimeError("File save is not yet confirmed in a movie shard")
@@ -187,7 +188,7 @@ async def recover_source(client, persistence, allowed):
                 uploaded = message.date.timestamp() if message and message.date else 0
                 await persistence.receive(source["_id"], message_id, media, uploaded_at=uploaded, live=False)
                 receipt = await persistence.receipts.find_one({"_id": receipt_id})
-            if receipt["state"] not in {"done", "ignored"}:
+            if receipt["state"] not in {"done", "ignored", "failed"}:
                 blocked = True
             if not blocked:
                 checkpoint = message_id
@@ -206,6 +207,15 @@ async def recover_source(client, persistence, allowed):
             },
         )
         raise
+
+
+MAX_RECEIPT_ATTEMPTS = 40  # the retries grow to 43 minutes: more than a day
+
+
+async def _tell_admin(client, text):
+    from plugins.filter import send_smart_log  # late: filter.py is the large search plugin
+
+    await send_smart_log(client, text)
 
 
 async def run_live_indexer(client):
@@ -231,10 +241,19 @@ async def run_live_indexer(client):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning("Live indexing deferred: %s", type(error).__name__)
+            logger.warning(
+                "Live indexing deferred: %s message=%s", type(error).__name__, (receipt or {}).get("_id")
+            )
             if receipt and not indexed:
                 try:
-                    await persistence.retry(persistence.receipts, receipt, error)
+                    if int(receipt.get("attempts", 0)) >= MAX_RECEIPT_ATTEMPTS:
+                        await persistence.finish(
+                            persistence.receipts, receipt, {"state": "failed", "error": type(error).__name__}
+                        )
+                        await _tell_admin(client, f"⚠️ **#LiveIndexFailed**\n\nMessage `{receipt['_id']}` "
+                                                  f"could not be indexed: `{type(error).__name__}`")
+                    else:
+                        await persistence.retry(persistence.receipts, receipt, error)
                 except Exception as retry_error:
                     logger.warning(
                         "Receipt lease retained during database outage: %s", type(retry_error).__name__
@@ -400,6 +419,7 @@ async def publish_release(client, job, persistence):
                 await persistence.finish(
                     persistence.posts, job, {"state": "blocked", "error": type(error).__name__}
                 )
+                await _tell_admin(client, f"⚠️ **#ReleaseBlocked**\n\n{job['metadata']['title']}: `{type(error).__name__}`")
         except BaseException:
             # Includes cancellation and database failure after a successful
             # send. No blind resend: expired sending claims become uncertain.

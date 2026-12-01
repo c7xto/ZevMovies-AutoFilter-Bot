@@ -356,6 +356,9 @@ async def group_has_bot(client, group_id: int, username: str) -> bool | None:
     return not any(word in str(member.status).upper() for word in ("LEFT", "BANNED"))
 
 
+REMINDERS_MAX = 10  # per chat, then it is left alone
+
+
 async def remind_round(client, new_client, database, state: dict, text: str, markup, new: NewBot,
                        new_bot_id: str, *, dry_run: bool = False, save=lambda: None,
                        sleep=asyncio.sleep) -> dict:
@@ -366,13 +369,16 @@ async def remind_round(client, new_client, database, state: dict, text: str, mar
     dead = state.setdefault("dead", [])
     last = state.setdefault("last", {})
     handled = state.setdefault("round", [])
+    counts = state.setdefault("count", {})  # reminders sent per chat
     known = await moved_users(database, users, new_bot_id)
     group_ids = set(groups)
-    summary = {"sent": 0, "moved": 0, "unsure": 0, "dead": 0, "failed": 0}
+    summary = {"sent": 0, "moved": 0, "unsure": 0, "dead": 0, "failed": 0, "limit": 0}
 
     async def handle(chat_id: int) -> str:
         if chat_id in dead:
             return "dead"
+        if counts.get(str(chat_id), 0) >= REMINDERS_MAX and not dry_run:
+            return "limit"  # the last reminder stays where it is
         if chat_id in known:
             has_moved = True
         elif chat_id in group_ids:
@@ -402,10 +408,12 @@ async def remind_round(client, new_client, database, state: dict, text: str, mar
             dead.append(chat_id)
             return "dead"
         last[str(chat_id)] = sent.id
+        counts[str(chat_id)] = counts.get(str(chat_id), 0) + 1
         return "sent"
 
+    done = set(handled)
     for chat_id in users + groups:
-        if chat_id in handled and not dry_run:
+        if chat_id in done and not dry_run:
             continue
         try:
             outcome = await handle(chat_id)
@@ -420,8 +428,13 @@ async def remind_round(client, new_client, database, state: dict, text: str, mar
         summary[outcome] += 1
         if not dry_run:
             handled.append(chat_id)
-            save()
-        await sleep(1.0)
+            done.add(chat_id)
+            if outcome == "sent" or len(handled) % 25 == 0:
+                save()
+        if outcome not in ("dead", "unsure", "limit"):
+            await sleep(1.0)
+    if not dry_run:
+        save()
     return summary
 
 

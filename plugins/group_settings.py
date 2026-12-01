@@ -77,6 +77,23 @@ async def is_group_admin(client, chat_id: int, user_id: int) -> bool:
     return member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
 
 
+async def require_channel_admin(client, channel, user):
+    """The bot must not hand out links to a channel the person does not run.
+    One answer for "not found" and "not yours", so IDs cannot be probed."""
+    if user is None:
+        raise ChannelConfigurationError("Send it from your own account, not as an anonymous admin.")
+    if user.id in ADMIN_ID:
+        return
+    try:
+        chat = await client.get_chat(channel)
+        member = await client.get_chat_member(chat.id, user.id)
+        allowed = member.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
+    except Exception:
+        allowed = False
+    if not allowed:
+        raise ChannelConfigurationError("I could not find that channel, or you are not an admin there.")
+
+
 def settings_view(title: str, options: dict, username: str):
     def switch(key):
         return "On" if options[key] else "Off"
@@ -160,6 +177,8 @@ async def group_settings_tap(client: Client, callback: CallbackQuery):
     if key == "gate_mode":
         if not (channel and channel.get("private")):
             return
+        if not await is_group_admin(client, channel["id"], callback.from_user.id):
+            return await _note(callback.message, "⚠️ Only an admin of that channel can change this.")
         request = not channel.get("join_request")
         try:
             link = await client.create_chat_invite_link(channel["id"], creates_join_request=request)
@@ -216,6 +235,7 @@ async def group_gate_input(client: Client, message: Message):
 
     try:
         identifier, link = channel_ref(message)
+        await require_channel_admin(client, identifier, message.from_user)
         verified = await resolve_request_fsub_channel(
             client, f"{identifier} {link}" if link else str(identifier)
         )

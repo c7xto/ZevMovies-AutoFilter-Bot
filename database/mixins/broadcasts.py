@@ -145,7 +145,8 @@ class BroadcastMixin:
                     "last_error": str(error)[:500],
                 },
                 "$inc": {"attempts": 1 if count_attempt else 0},
-                "$unset": {"lock_token": "", "locked_until": "", "control_requested": ""},
+                # control_requested stays: a Stop tapped while waiting must count.
+                "$unset": {"lock_token": "", "locked_until": ""},
             },
         )
         return result.matched_count == 1

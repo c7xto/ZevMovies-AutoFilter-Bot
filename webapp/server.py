@@ -45,6 +45,7 @@ from plugins.filter import (
     clean_query,
     extract_attributes,
 )
+from plugins.log_safety import install_log_redaction
 from plugins.workload import WorkloadRejected, validate_search_query
 from webapp import titles
 
@@ -466,6 +467,7 @@ class DbStore:
                 await collection.create_index(
                     "created_at", expireAfterSeconds=JOB_TTL_SECONDS, name="created_at_ttl"
                 )
+                await collection.create_index([("state", 1), ("created_at", 1)], name="state_created")
                 self._ttl_index_ready = True
             except Exception as error:
                 logger.warning("TTL index for %s not created (%s)", JOBS_COLLECTION, type(error).__name__)
@@ -515,6 +517,7 @@ HOME_KEY = web.AppKey("home_cache", dict)
 INFLIGHT_KEY = web.AppKey("inflight", dict)
 SLOTS_KEY = web.AppKey("store_slots", asyncio.Semaphore)
 WARMUP_KEY = web.AppKey("warm_up_task", asyncio.Task)
+UPKEEP_KEY = web.AppKey("upkeep_task", asyncio.Task)
 USER_KEY = web.RequestKey("user_id", int)
 
 
@@ -543,6 +546,12 @@ async def api_guard(request, handler):
         enabled = True
     if not enabled:
         return _bad("disabled", 503)
+    scope = request.path.rsplit("/", 1)[-1]
+    if scope in RATE_LIMITS and request.method == "POST":
+        retry_after = request.app[LIMITER_KEY].hit(user_id, scope, RATE_LIMITS[scope])
+        if retry_after:
+            return _json({"error": "slow_down", "retry_after": retry_after}, 429,
+                         **{"Retry-After": str(retry_after)})
     try:
         banned = await request.app[STORE_KEY].is_banned(user_id)
     except Exception as error:
@@ -550,19 +559,13 @@ async def api_guard(request, handler):
         return _bad("unavailable", 503)
     if banned:
         return _bad("banned", 403)
-    scope = request.path.rsplit("/", 1)[-1]
-    if scope in RATE_LIMITS and request.method == "POST":
-        retry_after = request.app[LIMITER_KEY].hit(user_id, scope, RATE_LIMITS[scope])
-        if retry_after:
-            return _json({"error": "slow_down", "retry_after": retry_after}, 429,
-                         **{"Retry-After": str(retry_after)})
     request[USER_KEY] = user_id
     try:
         return await handler(request)
     except web.HTTPException as error:
         return _bad("not_found" if error.status == 404 else "bad_request", error.status)
     except Exception as error:
-        logger.error("API %s failed (%s)", scope, type(error).__name__)
+        logger.error("API %s failed (%s)", scope, type(error).__name__, exc_info=True)
         return _bad("server", 500)
 
 
@@ -950,6 +953,8 @@ async def _revalidate_static(request, response):
     reaches Telegram's webview at once instead of after heuristic caching."""
     if not request.path.startswith("/api") and "Cache-Control" not in response.headers:
         response.headers["Cache-Control"] = "no-cache"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
 
 
 def create_app(bot_token, store, *, limiter=None, warm_up=False):
@@ -977,6 +982,14 @@ def create_app(bot_token, store, *, limiter=None, warm_up=False):
     return app
 
 
+async def _start_upkeep(app):
+    app[UPKEEP_KEY] = asyncio.create_task(app[STORE_KEY].db.run_upkeep())
+
+
+async def _stop_upkeep(app):
+    app[UPKEEP_KEY].cancel()
+
+
 async def _close_tmdb(_app):
     await tmdb.close_tmdb_client()
 
@@ -984,6 +997,7 @@ async def _close_tmdb(_app):
 def main():
     load_dotenv(ROOT.parent / ".env")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    install_log_redaction()
     bot_token = os.getenv("BOT_TOKEN")
     if not bot_token:
         raise SystemExit("BOT_TOKEN is not set")
@@ -992,6 +1006,8 @@ def main():
     if db.main_db is None:
         raise SystemExit("Operations database is not configured")
     app = create_app(bot_token, DbStore(db), warm_up=True)
+    app.on_startup.append(_start_upkeep)
+    app.on_shutdown.append(_stop_upkeep)
     app.on_cleanup.append(_close_tmdb)
     web.run_app(app, host=HOST, port=PORT)
 

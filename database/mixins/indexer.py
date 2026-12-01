@@ -86,11 +86,8 @@ class IndexerMixin:
         update = {"$set": {"state": state, "updated": time.time()}}
         if state == "queued":
             update["$unset"] = {"lock_token": "", "locked_until": ""}
-        result = await self.indexer_col.update_one(
-            {"_id": str(chat_id)},
-            update,
-            upsert=True,
-        )
+        # Never create a task here: an old button would make one without its channel.
+        result = await self.indexer_col.update_one({"_id": str(chat_id)}, update)
         if not result.acknowledged:
             raise RuntimeError("Indexer task update was not acknowledged")
 

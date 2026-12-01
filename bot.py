@@ -254,7 +254,7 @@ class AutoFilterBot(Client):
 
         for number, col in enumerate(db.file_cols, 1):
             try:
-                if await col.find_one({"search_tokens": {"$exists": False}}, {"_id": 1}):
+                if await col.find_one({"search_tokens": {"$exists": False}}, {"_id": 1}, max_time_ms=2000):
                     logger.warning(
                         "Shard %s has rows without search_tokens. Run "
                         "`python tools/migrate_search_tokens.py --apply`.",
@@ -286,7 +286,7 @@ class AutoFilterBot(Client):
         mark_ready()
 
         supervisor.start_accepting()
-        supervisor.spawn(self._ready_heartbeat(), key="worker:ready", owner="bot")
+        supervisor.spawn(keep_running(lambda: self._ready_heartbeat(), "ready"), key="worker:ready", owner="bot")
 
         from plugins.broadcast import run_broadcast_worker
 
@@ -301,12 +301,12 @@ class AutoFilterBot(Client):
         )
         from plugins.live_library import run_live_indexer
 
-        supervisor.spawn(run_live_indexer(self), key="worker:live-indexer", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_live_indexer(self), "live-indexer"), key="worker:live-indexer", owner="bot")
         logger.info("✅ Durable indexer worker started.")
         from plugins.realtime_indexer import run_notification_worker
         from plugins.live_library import run_release_worker
 
-        supervisor.spawn(run_release_worker(self), key="worker:smart-releases", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_release_worker(self), "smart-releases"), key="worker:smart-releases", owner="bot")
 
         supervisor.spawn(
             db.ensure_search_catalog(),
@@ -315,24 +315,25 @@ class AutoFilterBot(Client):
             resources=("search-catalog",),
             drain_on_shutdown=True,
         )
-        supervisor.spawn(run_health_monitor(self), key="worker:health", owner="bot")
-        supervisor.spawn(run_cache_reaper(), key="worker:cache_reaper", owner="bot")
-        supervisor.spawn(run_deletion_worker(self), key="worker:deletion", owner="bot")
+        supervisor.spawn(keep_running(db.run_upkeep, "upkeep"), key="worker:upkeep", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_health_monitor(self), "health"), key="worker:health", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_cache_reaper(), "cache_reaper"), key="worker:cache_reaper", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_deletion_worker(self), "deletion"), key="worker:deletion", owner="bot")
         supervisor.spawn(
-            run_notification_worker(self),
+            keep_running(lambda: run_notification_worker(self), "announcement-outbox"),
             key="worker:announcement-outbox",
             owner="bot",
         )
         from plugins.weekly_summary import run_weekly_summary
 
-        supervisor.spawn(run_weekly_summary(self), key="worker:weekly-summary", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_weekly_summary(self), "weekly-summary"), key="worker:weekly-summary", owner="bot")
         from plugins.updater import report_update_result
 
         supervisor.spawn(report_update_result(self), key="worker:update-report", owner="bot")
         from plugins.webapp_jobs import run_menu_button_sync, run_webapp_worker
 
-        supervisor.spawn(run_webapp_worker(self), key="worker:webapp-jobs", owner="bot")
-        supervisor.spawn(run_menu_button_sync(self), key="worker:webapp-menu", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_webapp_worker(self), "webapp-jobs"), key="worker:webapp-jobs", owner="bot")
+        supervisor.spawn(keep_running(lambda: run_menu_button_sync(self), "webapp-menu"), key="worker:webapp-menu", owner="bot")
         logger.info("✅ Maintenance workers started.")
 
     async def _ready_heartbeat(self):

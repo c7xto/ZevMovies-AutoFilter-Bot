@@ -11,6 +11,7 @@ import asyncio
 import logging
 
 from pyrogram import Client, filters
+from pyrogram.enums import ChatType
 from pyrogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from database.local_state import local_state
@@ -59,6 +60,9 @@ async def readiness_message_gate(client: Client, message: Message):
         message.stop_propagation()
         return
     logger.info("Dropped update during bootstrap chat=%s", getattr(message.chat, "id", None))
+    if getattr(message.chat, "type", None) != ChatType.PRIVATE:
+        message.stop_propagation()  # never a public notice in groups or channels
+        return
     await telegram_call(
         lambda: message.reply_text(
             "⏳ The bot is starting. Please try again in a few seconds.",

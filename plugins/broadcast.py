@@ -283,6 +283,24 @@ async def _copy_broadcast(client, job, recipient_id, audience):
     )
 
 
+MAX_FAILURES_IN_A_ROW = 50
+
+
+async def _pause_if_everything_fails(job, outcome, error):
+    """The same failure for many people in a row is the message, not the people."""
+    if not outcome.startswith("failed"):
+        job["_failed_in_a_row"] = 0
+        return
+    job["_failed_in_a_row"] = job.get("_failed_in_a_row", 0) + 1
+    if job["_failed_in_a_row"] == 1:
+        logger.warning("Broadcast delivery failed job=%s error_type=%s", job.get("_id"), type(error).__name__)
+    if job["_failed_in_a_row"] == MAX_FAILURES_IN_A_ROW:
+        logger.error("Broadcast paused: %s failures in a row job=%s", MAX_FAILURES_IN_A_ROW, job.get("_id"))
+        job["_failed_in_a_row"] = 0
+        await db.request_broadcast_control(job["_id"], "pause")
+        job["_last_control_check"] = float("-inf")
+
+
 async def _apply_control_if_requested(client, job, *, force=False):
     now_mono = time.monotonic()
     if not force and now_mono - float(job.get("_last_control_check", 0.0)) < _CONTROL_CHECK_SECONDS:
@@ -316,6 +334,7 @@ async def _run_broadcast_job(client, job):
     if job["target"] in ("users", "both") and not job.get("users_done"):
         banned_users = set(await db.get_banned_users())
         async for user_id in db.iter_user_ids_after(job.get("user_cursor")):
+            failure = None
             if user_id in banned_users:
                 outcome = "skipped_banned"
             else:
@@ -329,9 +348,10 @@ async def _run_broadcast_job(client, job):
                 except FloodWait:
                     raise  # the worker waits, then continues with this user
                 except Exception as error:
-                    outcome = "failed_user"
+                    outcome, failure = "failed_user", error
                     logger.info("User broadcast failed error_type=%s", type(error).__name__)
             await _checkpoint(job, "user", user_id, outcome)
+            await _pause_if_everything_fails(job, outcome, failure)
             await _edit_broadcast_status(client, job)
             if await _apply_control_if_requested(client, job):
                 return job["status"]
@@ -345,6 +365,7 @@ async def _run_broadcast_job(client, job):
 
     if job["target"] in ("groups", "both") and not job.get("groups_done"):
         async for group_id in db.iter_broadcast_groups_after(job.get("group_cursor")):
+            failure = None
             try:
                 broadcast_message = await _copy_broadcast(client, job, group_id, "group")
                 await _apply_delivery_options(broadcast_message, job, "group")
@@ -352,9 +373,10 @@ async def _run_broadcast_job(client, job):
             except FloodWait:
                 raise
             except Exception as error:
-                outcome = "failed_group"
+                outcome, failure = "failed_group", error
                 logger.info("Group broadcast failed error_type=%s", type(error).__name__)
             await _checkpoint(job, "group", group_id, outcome)
+            await _pause_if_everything_fails(job, outcome, failure)
             await _edit_broadcast_status(client, job)
             if await _apply_control_if_requested(client, job):
                 return job["status"]
@@ -549,10 +571,10 @@ async def bc_stop_confirm(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^bc_confirm$") & filters.user(ADMIN_ID))
 async def bc_confirm(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback, "Saving broadcast…")
-    pending = await local_state.get_json(
-        "broadcast-preview", callback.message.chat.id
-    )
-    await local_state.delete("broadcast-preview", callback.message.chat.id)
+    # Per preview, not per chat: an older preview must never send a newer message.
+    preview_key = f"{callback.message.chat.id}:{callback.message.id}"
+    pending = await local_state.get_json("broadcast-preview", preview_key)
+    await local_state.delete("broadcast-preview", preview_key)
     if not pending:
         await callback.message.edit_text("⚠️ **Broadcast preview expired.** Run `/broadcast` again.")
         return
@@ -680,12 +702,12 @@ async def broadcast_handler(client: Client, message: Message):
             [InlineKeyboardButton("✕ Cancel", callback_data="bc_cancel")],
         ]
     )
-    await message.reply_text(
+    preview = await message.reply_text(
         "\n".join(preview_lines),
         reply_markup=confirm_markup,
         reply_parameters=None,
     )
-    await local_state.set_json("broadcast-preview", message.chat.id, {
+    await local_state.set_json("broadcast-preview", f"{message.chat.id}:{preview.id}", {
         "source_chat_id": message.reply_to_message.chat.id,
         "source_message_id": message.reply_to_message.id,
         "do_pin": do_pin,

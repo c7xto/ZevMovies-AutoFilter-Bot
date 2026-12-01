@@ -93,7 +93,10 @@ def utc_now() -> str:
 def read_state(path: Path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        logger.error("update state unreadable (%s): no rollback protection for this update", type(error).__name__)
         return None
     return data if isinstance(data, dict) else None
 
@@ -124,6 +127,7 @@ def load_settings(env_file: Path, environ=None) -> dict:
 
         values = {k: v for k, v in dotenv_values(env_file).items() if v is not None}
     except ImportError:
+        logger.error("python-dotenv is missing: .env is ignored, so the mini app will not start")
         values = {}
     values.update(environ if environ is not None else os.environ)
     return values
@@ -194,6 +198,7 @@ def perform_rollback(state: dict, reason: str, *, root: Path = ROOT,
         code, output = runner([python, "-m", "pip", "install", "-r", str(req)], cwd=root, timeout=1200)
         if code != 0:
             note = f"; pip reinstall failed: {output[-300:]}"
+            logger.error("rolled back, but the old packages could not be installed again")
     state.update(result="rolled_back", reason=reason + note)
     return state
 
@@ -462,7 +467,10 @@ class Supervisor:
     def run(self) -> int:
         self.install_signals()
         try:
-            self.start_all()
+            try:
+                self.start_all()
+            except Exception:  # tick() starts what is missing
+                logger.exception("start failed; continuing")
             while self.stop_signal is None:
                 try:
                     self.tick()

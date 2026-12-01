@@ -413,7 +413,7 @@ def test_reminders_only_reach_chats_known_not_to_have_moved():
     assert client.sent == [1, -10]
     assert set(client.deleted) == {(1, 50), (4, 55), (-20, 60)}
     assert state["dead"] == [3] and state["last"] == {"1": 101, "-10": 102}
-    assert summary == {"sent": 2, "moved": 3, "unsure": 2, "dead": 1, "failed": 0}
+    assert summary == {"sent": 2, "moved": 3, "unsure": 2, "dead": 1, "failed": 0, "limit": 0}
     assert 4 in db._moved
 
 

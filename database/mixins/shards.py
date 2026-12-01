@@ -167,6 +167,21 @@ class ShardsMixin:
     def _invalidate_file_count(self):
         self._file_count_cache = (0.0, 0)
 
+    async def run_upkeep(self):
+        """Every process that reads the library needs this: bring a shard back
+        soon after an outage, and drop expired cache entries."""
+        ticks = 0
+        while True:
+            await asyncio.sleep(30)
+            ticks += 1
+            try:
+                if self.unavailable_shards():
+                    await self.probe_shards()
+                if ticks % 10 == 0:
+                    self.purge_caches()
+            except Exception as error:
+                logger.warning("Upkeep skipped: %s", type(error).__name__)
+
     def purge_caches(self):
         """Evict expired in-memory entries that were never read again."""
         return local_state.sweep()

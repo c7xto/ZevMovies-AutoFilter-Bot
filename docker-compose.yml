@@ -24,4 +24,4 @@ services:
       SESSION_WORKDIR: /app/runtime
     tmpfs:
       - /tmp:size=64m,mode=1777
-      - /app/runtime:size=32m,mode=0700
+      - /app/runtime:size=256m,mode=0700

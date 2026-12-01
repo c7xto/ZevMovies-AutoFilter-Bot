@@ -205,30 +205,33 @@ class CatalogMixin:
 
     async def purge_by_pattern(self, pattern):
         deleted_total = 0
-        deleted_ids = []
         for col in self.file_cols:
             try:
-                deleted_documents = []
+                batch = []
                 cursor = col.find(
                     {"file_name": {"$regex": pattern, "$options": "i"}},
                     {"file_id": 1, "file_name": 1, "language_tags": 1},
                 )
                 async for doc in cursor:
-                    deleted_documents.append(doc)
-                    if doc.get("file_id"):
-                        deleted_ids.append(doc["file_id"])
-                result = await col.delete_many({"file_name": {"$regex": pattern, "$options": "i"}})
-                deleted_total += result.deleted_count
-                if result.deleted_count:
-                    await self.increment_language_counters(
-                        deleted_documents[: result.deleted_count], -1
-                    )
+                    batch.append(doc)
+                    if len(batch) >= 1000:
+                        deleted_total += await self._purge_batch(col, batch)
+                        batch = []
+                if batch:
+                    deleted_total += await self._purge_batch(col, batch)
             except Exception as e:
                 logger.warning("Pattern purge skipped an unavailable cluster: %s", e)
-        await self._release_registry_ids(deleted_ids)
         if deleted_total:
             self._invalidate_file_count()
         return deleted_total
+
+    async def _purge_batch(self, col, documents):
+        """Delete exactly these rows: one added meanwhile keeps its registry claim."""
+        result = await col.delete_many({"_id": {"$in": [doc["_id"] for doc in documents]}})
+        if result.deleted_count:
+            await self.increment_language_counters(documents[: result.deleted_count], -1)
+        await self._release_registry_ids([doc["file_id"] for doc in documents if doc.get("file_id")])
+        return result.deleted_count
 
     async def sample_names_by_pattern(self, pattern, limit=4):
         """A few matching names from every cluster, for the cleanup preview."""
@@ -246,8 +249,8 @@ class CatalogMixin:
         for col in self.file_cols:
             try:
                 total += await col.count_documents({"file_name": {"$regex": pattern, "$options": "i"}})
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("Pattern count misses a cluster: %s", type(error).__name__)
         return total
 
     async def get_file(self, file_obj_id):

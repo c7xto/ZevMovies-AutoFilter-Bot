@@ -430,12 +430,14 @@ async def start_handler(client: Client, message: Message):
             pass
 
     payload = message.command[1] if len(message.command) > 1 else ""
-    if payload == MOVED_PAYLOAD:
-        payload = ""  # from the old bot's "we moved" notice: show the normal welcome
+    if payload in (MOVED_PAYLOAD, "start"):
+        payload = ""  # the old bot's "we moved" notice and the group buttons: show the normal welcome
+    if payload == "help":
+        return await message.reply_text(ui_text.search_guide_text(), parse_mode=ParseMode.HTML)
 
     # Catch Group Search Deep-Links
     if payload.startswith("search_"):
-        query = payload.replace("search_", "").replace("_", " ")
+        query = payload.removeprefix("search_").replace("_", " ")
         from plugins.filter import auto_filter
 
         return await auto_filter(client, message, manual_query=query)

@@ -61,7 +61,7 @@ async def fm_search_prompt(client: Client, callback: CallbackQuery):
 async def filesearch_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         return await message.reply_text("⚠️ **Usage:** `/filesearch [query]`")
-    query = message.text.split(" ", 1)[1]
+    query = " ".join(message.command[1:])
     await _do_file_search(client, message, query)
 
 
@@ -231,6 +231,14 @@ async def fm_verified_cleanup_confirm(client: Client, callback: CallbackQuery):
         await status.edit_text(f"⚠️ **Cleanup not started:** `{exc}`")
 
 
+async def _quiet_edit(message, text):
+    """A progress line that cannot be shown must not stop the work."""
+    try:
+        await message.edit_text(text)
+    except Exception as error:
+        logger.info("Progress not shown: %s", type(error).__name__)
+
+
 async def _run_verified_cleanup(status_msg, admin_id):
     last_update = 0.0
     latest = {"scanned": 0, "deleted": 0, "total": 0}
@@ -253,7 +261,8 @@ async def _run_verified_cleanup(status_msg, admin_id):
         filled = min(10, int(percent / 10))
         bar = "▰" * filled + "▱" * (10 - filled)
         eta_text = "Calculating…" if speed <= 0 else f"{eta // 60}m {eta % 60}s"
-        await status_msg.edit_text(
+        await _quiet_edit(
+            status_msg,
             "🧹 **Verified Exact Cleanup • Running**\n\n"
             f"`{bar}`  **{percent:.1f}%**\n"
             f"📂 Cluster `{progress.get('cluster', 1)}/"

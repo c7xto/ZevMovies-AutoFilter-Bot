@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from pymongo import InsertOne, UpdateOne
 from pymongo.errors import BulkWriteError, DuplicateKeyError
 from database.shard_router import CAPACITY_LIMIT_MB, is_capacity_error
@@ -241,10 +242,22 @@ class FilesMixin:
         if repairs:
             result = await self.registry_col.bulk_write(repairs, ordered=False)
             repaired = int(result.modified_count)
+        # An old claim with no row anywhere is left from a killed save; the
+        # release itself re-checks every cluster and skips when one is down.
+        hour_ago = time.time() - 3600
+        stale = [
+            doc["file_id"]
+            for doc in registry_docs
+            if doc.get("file_id") and doc["file_id"] not in locations
+            and hasattr(doc["_id"], "generation_time") and doc["_id"].generation_time.timestamp() < hour_ago
+        ]
+        if stale:
+            logger.warning("Releasing %s file claims without a stored row", len(stale))
+            await self._release_registry_ids(stale)
         return {
             "checked": checked,
             "repaired": repaired,
-            "unresolved": max(0, checked - repaired),
+            "unresolved": max(0, checked - repaired - len(stale)),
         }
 
     async def _registry_bulk_reserve(self, files: list) -> tuple:
@@ -293,7 +306,7 @@ class FilesMixin:
                 reserved = [fid for idx, fid in enumerate(file_ids) if idx not in failed_indexes]
                 if reserved:
                     try:
-                        await self.registry_col.delete_many({"file_id": {"$in": reserved}})
+                        await self._release_registry_ids(reserved)
                     except Exception as rollback_error:
                         logger.error(
                             "Registry reservation rollback failed for %s IDs: %s",
@@ -361,7 +374,18 @@ class FilesMixin:
 
         if not new_files:
             return 0, duplicates
+        try:
+            return await self._store_reserved_files(new_files, duplicates)
+        except BaseException:
+            # Stopped or failed: claims without a stored row would make these
+            # files look like duplicates for good. Rows that were stored keep theirs.
+            try:
+                await asyncio.shield(self._release_registry_ids([f["file_id"] for f in new_files]))
+            except Exception as error:  # reconcile releases them later
+                logger.warning("Claims of an unsaved batch not released yet: %s", type(error).__name__)
+            raise
 
+    async def _store_reserved_files(self, new_files, duplicates):
         saved_total = 0
         saved_documents = []
         remaining = new_files[:]
@@ -439,15 +463,6 @@ class FilesMixin:
                     logger.error(f"Cluster {i + 1} FULL — add another database (next free DATABASE_URI_N) to .env")
                 else:
                     logger.warning(f"Cluster {i + 1} bulk insert partial failure: {e}")
-
-        if remaining and self.registry_col is not None:
-            # Nothing left could actually be stored — roll back their
-            # registry reservations so these file_ids aren't permanently
-            # (and incorrectly) marked as taken.
-            try:
-                await self.registry_col.delete_many({"file_id": {"$in": [f["file_id"] for f in remaining]}})
-            except Exception as e:
-                logger.warning(f"Registry rollback failed for {len(remaining)} unsaved files: {e}")
 
         if remaining:
             # Every cluster was either at its safety margin or rejected the

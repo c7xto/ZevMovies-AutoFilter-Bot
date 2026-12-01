@@ -45,7 +45,7 @@ async def request_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         return await message.reply_text("**Usage:** `/request [Movie Name]`\nExample: `/request Oppenheimer`")
 
-    movie_name = message.text.split(" ", 1)[1][:40]
+    movie_name = " ".join(message.command[1:])[:40]
     await send_request_ticket(client, message.from_user, movie_name, message)
 
 

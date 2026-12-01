@@ -101,7 +101,29 @@ async def _persist_passed_gate_state(user_id: int, passed_due_gates):
         logger.warning("Legacy verification cache persistence timed out")
 
 
+_lookups: dict = {}  # (client, kind, channel...) -> (until, answer)
+
+
+async def _remembered(key, seconds, lookup):
+    """Many people tap the same gate after a broadcast: ask Telegram once."""
+    entry = _lookups.get(key)
+    if entry and entry[0] > time.monotonic():
+        return entry[1]
+    answer = await lookup()
+    if len(_lookups) > 500:
+        _lookups.clear()
+    _lookups[key] = (time.monotonic() + seconds, answer)
+    return answer
+
+
 async def _invite_link_is_dead(client, ch_str, link, require_join_request=False) -> bool:
+    return await _remembered(
+        (id(client), "link", ch_str, link, require_join_request), 60,
+        lambda: _check_invite_link(client, ch_str, link, require_join_request),
+    )
+
+
+async def _check_invite_link(client, ch_str, link, require_join_request=False) -> bool:
     """True only when Telegram confirms the link is revoked, expired or full,
     or (for request-to-join gates) confirms it is a direct-join link."""
     if not ch_str.lstrip("-").isdigit():
@@ -258,6 +280,12 @@ async def _deliver_file(client, chat_id, user_id: int, file_obj_id: str):
 
 
 async def _channel_display_name(client, channel_id) -> str:
+    return await _remembered(
+        (id(client), "name", str(channel_id)), 600, lambda: _read_channel_name(client, channel_id)
+    )
+
+
+async def _read_channel_name(client, channel_id) -> str:
     try:
         ch = int(str(channel_id)) if str(channel_id).lstrip("-").isdigit() else str(channel_id)
         chat = await asyncio.wait_for(client.get_chat(ch), timeout=_VERIFICATION_IO_TIMEOUT)
@@ -350,34 +378,10 @@ async def _collect_outstanding_gates(client, user_id: int, group_id=None):
         except (TypeError, ValueError):
             return 0.0
 
-    legacy_status = {}
-    sources = {gate.get("source") for gate in gates}
-    legacy_readers = {}
-    if "request_fsub" in sources and hasattr(db, "get_req_fsub_gate_status"):
-        legacy_readers["request_fsub"] = db.get_req_fsub_gate_status(user_id)
-    if "two_stage" in sources and hasattr(db, "get_two_stage_gate_status"):
-        legacy_readers["two_stage"] = db.get_two_stage_gate_status(user_id)
-    if legacy_readers:
-        try:
-            values = await asyncio.wait_for(
-                asyncio.gather(*legacy_readers.values(), return_exceptions=True),
-                timeout=_VERIFICATION_IO_TIMEOUT,
-            )
-            for source, value in zip(legacy_readers, values):
-                if isinstance(value, VerificationResult):
-                    legacy_status[source] = value
-                elif isinstance(value, BaseException):
-                    record_workload_metric("verification_legacy_cache_read_failure")
-        except TimeoutError:
-            record_workload_metric("verification_legacy_cache_read_timeout")
-
     due = []
     for gate in gates:
         record = cache.get(gate["key"], {})
         if _timestamp(record.get("valid_until")) > now:
-            continue
-        old_status = legacy_status.get(gate.get("source"))
-        if old_status and old_status.status is VerificationStatus.PASS:
             continue
         due.append(gate)
     if not due:

@@ -159,7 +159,7 @@ _FIELDS = ("poster", "year", "overview", "genres")
 
 
 async def _search(parsed):
-    parsed, found = dict(parsed), {}
+    parsed, found, complete = dict(parsed), {}, True
     async with aiohttp.ClientSession(
         headers=_HEADERS, timeout=aiohttp.ClientTimeout(total=SOURCE_TIMEOUT)
     ) as session:
@@ -168,6 +168,7 @@ async def _search(parsed):
                 row = choose_row(parsed, await source(session, parsed["title"]))
             except Exception as error:
                 logger.info("Details source %s skipped: %s", name, type(error).__name__)
+                complete = False
                 continue
             if not row:
                 continue
@@ -181,7 +182,7 @@ async def _search(parsed):
             parsed["year"] = parsed["year"] or row["year"]
             if all(found.get(field) for field in _FIELDS):
                 break
-    return found
+    return found, complete
 
 
 async def find_details(parsed) -> dict:
@@ -193,9 +194,12 @@ async def find_details(parsed) -> dict:
         return dict(cached[1])
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT):
-            found = await _search(parsed)
+            found, complete = await _search(parsed)
     except TimeoutError:
+        logger.warning("Details lookup timed out")
         return {}
+    if not found and not complete:
+        return {}  # a source was down: ask again next time
     if len(_cache) >= _CACHE_MAX:
         _cache.clear()
     _cache[key] = (time.time(), found)

@@ -36,6 +36,14 @@ from plugins.workload import (
 )
 from utils import _no_preview, _html, html_user_mention
 
+
+async def _rejected(message, mentioned, error):
+    """Limits are only explained to someone who asked the bot, and not for long."""
+    if not mentioned:
+        return
+    notice = await message.reply_text(error.public_message)
+    await db.schedule_deletion(notice.chat.id, notice.id, 30)
+
 logger = logging.getLogger(__name__)
 
 
@@ -265,7 +273,7 @@ async def group_search(client: Client, message: Message):
         query = validate_search_query(query)
         await enforce_search_rate_limits(message.from_user.id, message.chat.id)
     except WorkloadRejected as exc:
-        return await message.reply_text(exc.public_message)
+        return await _rejected(message, mentioned, exc)
 
     indicator = await show_search_indicator(client, message.chat.id)
     start_time = time.time()
@@ -275,7 +283,7 @@ async def group_search(client: Client, message: Message):
         results = found["results"]
     except WorkloadRejected as exc:
         await remove_search_indicator(indicator)
-        return await message.reply_text(exc.public_message)
+        return await _rejected(message, mentioned, exc)
     except Exception:
         await remove_search_indicator(indicator)
         raise

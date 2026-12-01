@@ -83,8 +83,9 @@ class OperationsMixin:
         retry_after = max(1, int((max(0.0, 1.0 - remaining) / refill_per_second) + 0.999))
         return allowed, retry_after
 
-    async def acquire_action_lease(self, scope: str, key: str, ttl_seconds: int) -> str | None:
-        """Acquire a distributed idempotency lease, failing closed on errors."""
+    async def acquire_action_lease(self, scope: str, key: str, ttl_seconds: int) -> str | bool | None:
+        """Acquire a distributed idempotency lease; None when it is taken and
+        False when the store failed (the caller refuses in both cases)."""
         if self.action_leases_col is None:
             return None
         now = datetime.now(timezone.utc)
@@ -108,7 +109,7 @@ class OperationsMixin:
                 scope,
                 type(exc).__name__,
             )
-            return None
+            return False
 
     async def release_action_lease(self, scope: str, key: str, owner: str):
         if self.action_leases_col is None:

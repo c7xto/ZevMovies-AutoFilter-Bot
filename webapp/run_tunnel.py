@@ -66,10 +66,18 @@ async def _write_url(save, url: str) -> bool:
     return bool(ok)
 
 
+_TUNNEL_ENV = {
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "LANG", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+}
+
+
 async def run_once(save=save_url) -> int:
     """One cloudflared run; returns its exit code."""
     process = await asyncio.create_subprocess_exec(
         cloudflared_path(), *TUNNEL_ARGS,
+        # It needs no token or database address.
+        env={k: v for k, v in os.environ.items() if k.upper() in _TUNNEL_ENV},
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     saved = None

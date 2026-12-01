@@ -194,7 +194,11 @@ async def check_known_issues(client, config):
     for i, db_instance in enumerate(db.dbs):
         try:
             size_mb = await db.get_db_size(db_instance)
-        except Exception:
+        except Exception as error:
+            findings.append({
+                "label": f"Cluster {i + 1}", "ok": False,
+                "text": f"⚠️ Could not measure Cluster {i + 1} ({type(error).__name__}).",
+            })
             continue
         if size_mb >= CAPACITY_LIMIT_MB:
             findings.append(
@@ -299,11 +303,14 @@ async def check_known_issues(client, config):
                     "text": f'⚠️ Indexer task(s) stuck "running" for 2h+: `{stale_ids}` — may have crashed.',
                 }
             )
-    except Exception:
-        pass
+    except Exception as error:
+        findings.append({
+            "label": "Indexer", "ok": False,
+            "text": f"⚠️ Could not check the indexer tasks ({type(error).__name__}).",
+        })
 
     # ── TMDB key ───────────────────────────────────────────────────────────────
-    if not (os.getenv("TMDB_BEARER_TOKEN") or os.getenv("TMDB_API_READ_TOKEN")):
+    if not any(os.getenv(key) for key in ("TMDB_BEARER_TOKEN", "TMDB_API_READ_TOKEN", "TMDB_API_KEY")):
         findings.append(
             {
                 "label": "TMDB",
@@ -400,6 +407,23 @@ async def run_health_monitor(client):
                         f"File registration and control writes are unavailable.\nReference: `{reference}`",
                     )
 
+            # A full operations database refuses searches and file sends.
+            key = "operations_database_size"
+            try:
+                size = await db.get_db_size(db.operations_db)
+                if size < OPERATIONS_WARN_MB:
+                    _last_alert.pop(key, None)
+                else:
+                    issues.append(f"Operations database {size:.0f} MB")
+                    if await _should_alert(key):
+                        await send_smart_log(
+                            client,
+                            "⚠️ **#HealthAlert — Operations Database Filling Up**\n\n"
+                            f"`{size:.0f} MB` of about 512 MB is used.",
+                        )
+            except Exception as error:
+                logger.warning("Operations size check failed: %s", type(error).__name__)
+
         # ── 2. Check for stale indexer tasks ──────────────────────────────────
         key = "stale_indexer"
         try:
@@ -417,8 +441,8 @@ async def run_health_monitor(client):
                     )
             else:
                 _last_alert.pop(key, None)
-        except Exception:
-            pass
+        except Exception as error:
+            logger.warning("Stale indexer check failed: %s", type(error).__name__)
 
         # Repair registry location metadata independently of ingestion. A
         # successful physical insert must never be repeated merely because
@@ -631,6 +655,28 @@ async def retry_dead_letter_callback(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback, "Deletion queued for retry.", show_alert=True)
 
 
+OPERATIONS_WARN_MB = 400
+DELETIONS_AT_ONCE = 6
+
+
+async def _process_deletion_safely(client, job):
+    try:
+        await process_deletion_job(client, job)
+    except Exception as error:
+        logger.error(
+            "Deletion job processing failed without state loss job=%s: %s",
+            job.get("_id"),
+            error,
+        )
+        try:
+            await db.retry_deletion(
+                job["_id"],
+                deletion_retry_delay(int(job.get("attempts", 0))),
+            )
+        except Exception:
+            logger.exception("Could not defer deletion job after processing failure")
+
+
 async def run_deletion_worker(client):
     """Process durable Telegram message deletions in bounded batches."""
     while True:
@@ -639,22 +685,14 @@ async def run_deletion_worker(client):
             if not jobs:
                 await asyncio.sleep(5)
                 continue
-            for job in jobs:
-                try:
-                    await process_deletion_job(client, job)
-                except Exception as error:
-                    logger.error(
-                        "Deletion job processing failed without state loss job=%s: %s",
-                        job.get("_id"),
-                        error,
-                    )
-                    try:
-                        await db.retry_deletion(
-                            job["_id"],
-                            deletion_retry_delay(int(job.get("attempts", 0))),
-                        )
-                    except Exception:
-                        logger.exception("Could not defer deletion job after processing failure")
+            slots = asyncio.Semaphore(DELETIONS_AT_ONCE)
+
+            async def run(job):
+                async with slots:
+                    await _process_deletion_safely(client, job)
+
+            # One slow chat must not hold up everybody else's deletions.
+            await asyncio.gather(*[run(job) for job in jobs])
         except Exception as e:
             logger.error("Deletion worker iteration failed: %s", e)
             await asyncio.sleep(10)

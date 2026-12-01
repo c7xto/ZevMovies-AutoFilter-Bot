@@ -218,9 +218,11 @@ async def test_request_to_join_group_channel_works_like_a_global_gate(gate, monk
 # ── /settings ─────────────────────────────────────────────────────────────────
 
 
-def _channel_client(bot_status, user_status=ChatMemberStatus.ADMINISTRATOR):
-    async def member(chat_id, _user_id):
-        return SimpleNamespace(status=bot_status if chat_id == CHANNEL else user_status)
+def _channel_client(bot_status, user_status=ChatMemberStatus.ADMINISTRATOR, in_channel=ChatMemberStatus.OWNER):
+    async def member(chat_id, user_id):
+        if chat_id == CHANNEL:
+            return SimpleNamespace(status=bot_status if user_id == BOT.id else in_channel)
+        return SimpleNamespace(status=user_status)
 
     chat = SimpleNamespace(id=CHANNEL, title="News <b>", username="news", type=ChatType.CHANNEL)
     return SimpleNamespace(

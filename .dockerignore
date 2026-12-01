@@ -1,6 +1,9 @@
 .git
 .github
 .env
+.env.*
+!.env.example
+.claude
 *.session
 *.session-journal
 runtime/

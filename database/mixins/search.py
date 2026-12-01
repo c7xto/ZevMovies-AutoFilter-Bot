@@ -59,7 +59,8 @@ class SearchMixin:
                 # an ordered multi-word scan (measured at roughly 4 seconds).
                 async with asyncio.timeout(4.0):
                     mongo_cursor = (
-                        col.find(filter_mongo).sort("_id", -1).limit(limit).max_time_ms(3000)
+                        col.find(filter_mongo, {"search_tokens": 0, "language_tags": 0})
+                        .sort("_id", -1).limit(limit).max_time_ms(3000)
                     )
                     documents = [doc async for doc in mongo_cursor]
                     self.mark_shard_reachable(index, "search_ok")
@@ -203,7 +204,7 @@ class SearchMixin:
             if not cursor or not results:
                 return []
 
-    async def count_search_matches(self, words, cap=SEARCH_COUNT_CAP):
+    async def count_search_matches(self, words, cap=SEARCH_COUNT_CAP, failed=None):
         """Count indexed token matches on every readable shard in parallel.
 
         Each shard runs ``count_documents`` on the multikey ``search_tokens``
@@ -226,13 +227,15 @@ class SearchMixin:
                 logger.warning(
                     "Search count Cluster %s skipped error_type=%s", index + 1, type(e).__name__
                 )
+                if failed is not None:
+                    failed.append(index)
                 return 0
 
         counts = await asyncio.gather(*[_count(index) for index in self.readable_shard_indices()])
         total = sum(int(count or 0) for count in counts)
         return (cap, True) if total > cap else (total, False)
 
-    async def fetch_search_matches(self, words, limit=SEARCH_COUNT_CAP):
+    async def fetch_search_matches(self, words, limit=SEARCH_COUNT_CAP, failed=None):
         """Return up to ``limit`` slim token matches (no sort, index order)."""
         words = list(dict.fromkeys(word for word in words or [] if word))
         if not words:
@@ -251,6 +254,8 @@ class SearchMixin:
                 logger.warning(
                     "Search fetch Cluster %s skipped error_type=%s", index + 1, type(e).__name__
                 )
+                if failed is not None:
+                    failed.append(index)
                 return []
 
         shards = await asyncio.gather(*[_fetch(index) for index in self.readable_shard_indices()])
@@ -278,10 +283,11 @@ class SearchMixin:
                 "capped": False,
                 "incomplete": bool(page.get("incomplete")),
             }
-        total, capped = await self.count_search_matches(tokens, cap)
+        failed = []  # shards that did not answer: the list may be short
+        total, capped = await self.count_search_matches(tokens, cap, failed)
         extra = []
         if total > len(ranked):
-            matches = await self.fetch_search_matches(tokens, cap)
+            matches = await self.fetch_search_matches(tokens, cap, failed)
             ranked_all = await asyncio.to_thread(rank_search_results, query, matches, cap)
             seen = {str(doc.get("_id")) for doc in ranked_all}
             ranked = ranked_all + [doc for doc in ranked if str(doc.get("_id")) not in seen]
@@ -297,6 +303,7 @@ class SearchMixin:
             "extra": extra,
             "total": max(total, len(ranked)),
             "capped": capped,
+            "incomplete": bool(page.get("incomplete") or failed or self.unavailable_shards()),
         }
 
     async def get_prefix_suggestions(self, query, limit=3):

@@ -193,8 +193,12 @@ async def _release_week(key: str, config: dict) -> None:
         await db.update_config(SEARCH_SNAPSHOT_KEY, config.get(SEARCH_SNAPSHOT_KEY))
 
 
+def _with_note(text: str) -> str:
+    return f"{text}\n\n⚠️ Some numbers could not be read (n/a)." if NA in text else text
+
+
 async def send_summary(client, start: datetime, end: datetime, *, advance_search_snapshot=True):
-    text = await build_summary(start, end, advance_search_snapshot=advance_search_snapshot)
+    text = _with_note(await build_summary(start, end, advance_search_snapshot=advance_search_snapshot))
     delivered = 0
     for admin_id in ADMIN_ID:
         try:
@@ -218,13 +222,16 @@ async def run_weekly_summary(client):
                     try:
                         await send_summary(client, end - timedelta(days=7), end)
                     except Exception:
-                        await _release_week(key, config)
+                        try:
+                            await _release_week(key, config)
+                        except Exception as error:
+                            logger.error("weekly summary %s will not be retried: %s", key, type(error).__name__)
                         raise
             delay = min(seconds_until_next_send(datetime.now(TZ)), 3600)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("weekly summary loop error: %s", type(exc).__name__)
+            logger.warning("weekly summary loop error: %s", type(exc).__name__, exc_info=True)
             delay = 300
         await asyncio.sleep(max(delay, 1))
 
@@ -234,5 +241,5 @@ async def weekly_command(client, message):
     if message.from_user is None or message.from_user.id not in ADMIN_ID:
         return
     now = datetime.now(TZ)
-    text = await build_summary(now - timedelta(days=7), now, advance_search_snapshot=False)
+    text = _with_note(await build_summary(now - timedelta(days=7), now, advance_search_snapshot=False))
     await message.reply_text(text, parse_mode=ParseMode.HTML)

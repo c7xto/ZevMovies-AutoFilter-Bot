@@ -529,6 +529,18 @@ async def library_view(note=""):
     return (note + "\n\n" if note else "") + text, screen(rows, back=ROOT)
 
 
+def caption_template_problem(template: str) -> str | None:
+    """What is wrong with a caption template, or None. It is used for every file."""
+    sample = dict.fromkeys(
+        ("filename", "raw_filename", "size", "quality", "codec", "lang", "username"), "x"
+    )
+    try:
+        template.format(**sample, delete_minutes=5)
+    except Exception as error:
+        return f"the template has a mistake ({type(error).__name__}). Check the {{fields}}."
+    return None
+
+
 LOOK_FIELDS = {
     "welcome": "💬 Home text",
     "media": "🖼 Home media",
@@ -1305,6 +1317,8 @@ async def catch_admin_input(client: Client, message: Message):
         elif arg == "media":
             await db.update_config("start_media", raw)
             note = "✅ Home media saved"
+        elif arg == "caption" and (problem := caption_template_problem(raw)):
+            note = f"⚠️ Not saved: {problem}"
         elif arg == "caption":
             await db.update_config("file_caption_template", "" if raw.casefold() == "clear" else raw)
             note = "✅ Delivery caption " + ("reset" if raw.casefold() == "clear" else "saved")

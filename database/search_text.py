@@ -38,11 +38,17 @@ def language_tags_for_name(file_name: str) -> list[str]:
 # file_name to plain space-separated words (same idea as DreamXBotz's
 # save_file) removes that whole class of missed matches at the source,
 # instead of trying to special-case every possible symbol in the regex.
-_JUNK_TAG_RE = re.compile(r"http\S+|www\.\S+|@\w+", re.IGNORECASE)
+# A site address ends at its ending (".com", ".co.in"): whatever is glued on is the title.
+_JUNK_URL_RE = re.compile(
+    r"https?://\S+|www\.[a-z0-9-]+\.[a-z]{2,10}(?:\.(?:in|uk|au))?(?![a-z0-9])", re.IGNORECASE
+)
+_JUNK_TAG_RE = re.compile(r"@\w+")
+_JUNK_SHORT_TAG_RE = re.compile(r"@[A-Za-z0-9]+")
 _SYMBOL_RE = re.compile(r"[_\-\.#+$%^&*()!~`,;:\"'?/<>\[\]{}=|\\]")
 _WS_COLLAPSE_RE = re.compile(r"\s+")
 _SEASON_EPISODE_TOKEN_RE = re.compile(r"s(\d+)e(\d+)")
 _SEARCH_EXTENSION_TOKENS = {"mkv", "mp4", "avi", "mov", "zip", "srt"}
+_FILE_EXTENSION_WORDS = _SEARCH_EXTENSION_TOKENS | {"webm", "m4v", "ts", "rar", "mp3", "ass", "vtt"}
 _OPTIONAL_SEARCH_TOKENS = {
     "malayalam",
     "tamil",
@@ -103,10 +109,15 @@ def normalize_file_name(name: str) -> str:
     copy of the original if cleaning would otherwise empty it out."""
     if not name:
         return name
-    cleaned = _JUNK_TAG_RE.sub("", name)
-    cleaned = _SYMBOL_RE.sub(" ", cleaned)
-    cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned).strip()
-    return cleaned or name.strip()
+    without_urls = _JUNK_URL_RE.sub("", name)
+    # "@Channel_Leo_2023.mkv": the tag pattern reaches the extension, because
+    # "_" joins the title to it. Then only the "@Channel" part is the tag.
+    for tag in (_JUNK_TAG_RE, _JUNK_SHORT_TAG_RE):
+        cleaned = _SYMBOL_RE.sub(" ", tag.sub("", without_urls))
+        cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned).strip()
+        if any(word.casefold() not in _FILE_EXTENSION_WORDS for word in cleaned.split()):
+            return cleaned
+    return name.strip()
 
 
 def search_tokens_for_name(name: str, *, stored: bool = False) -> list[str]:
@@ -195,7 +206,13 @@ def primary_search_identity(name: str) -> str:
 
 
 def _fuzzy_query_identity(query: str) -> str:
-    tokens = normalized_search_identity(query).split()
+    identity = normalized_search_identity(query)
+    marker = _SEARCH_SERIES_MARKER_RE.search(identity)
+    # The file's identity ends before "S01E02" too; a short title must not be
+    # measured against a query that still carries it.
+    if marker and identity[: marker.start()].strip():
+        identity = identity[: marker.start()]
+    tokens = identity.split()
     title_tokens = [token for token in tokens if not _is_optional_search_token(token)]
     return " ".join(title_tokens or tokens)
 

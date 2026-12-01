@@ -7,6 +7,7 @@ from pyrogram.types import (
 from plugins.mobile_ui import MobileInlineKeyboardMarkup as InlineKeyboardMarkup
 from pyrogram.enums import ChatMemberStatus, ParseMode
 from database.db import db
+from database.local_state import local_state
 from plugins.group_settings import get_group_options
 from utils import _no_preview, html_user_mention
 
@@ -43,6 +44,8 @@ async def welcome_new_member(client: Client, update: ChatMemberUpdated):
     options = await get_group_options(update.chat.id)
     if not options["welcome"]:
         return
+    if await local_state.cooldown("welcome", update.chat.id, 20):
+        return  # many people joining at once get one welcome
 
     config = await db.get_config()
     update_channel = config.get("update_channel") or config.get("update_channel_link", "")

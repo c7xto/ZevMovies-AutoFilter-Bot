@@ -1,6 +1,9 @@
 """User records, bans and language preference."""
 
+import logging
 import time
+
+logger = logging.getLogger(__name__)
 
 
 class UsersMixin:
@@ -15,7 +18,8 @@ class UsersMixin:
                 )
                 return True
             return False
-        except Exception:
+        except Exception as error:
+            logger.warning("User not saved: %s", type(error).__name__)
             return False
 
     async def mark_bot_user(self, user_id, bot_id):
@@ -25,8 +29,8 @@ class UsersMixin:
             return
         try:
             await self.users_col.update_one({"_id": user_id}, {"$addToSet": {"bots": str(bot_id)}})
-        except Exception:
-            pass
+        except Exception as error:
+            logger.warning("Bot user not recorded: %s", type(error).__name__)
 
     async def get_all_users(self):
         if self.users_col is None:
@@ -105,5 +109,5 @@ class UsersMixin:
             return
         try:
             await self.users_col.update_one({"_id": user_id}, {"$set": {"language": lang}}, upsert=True)
-        except Exception:
-            pass
+        except Exception as error:
+            logger.warning("Language not saved: %s", type(error).__name__)

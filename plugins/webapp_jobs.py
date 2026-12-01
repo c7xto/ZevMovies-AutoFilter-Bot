@@ -118,18 +118,24 @@ async def claim_job(jobs, now: float | None = None):
     )
 
 
-async def requeue_stale(jobs, now: float | None = None) -> None:
-    """Jobs past their lease go back to the queue once, then fail."""
+async def requeue_stale(jobs, now: float | None = None) -> list:
+    """Jobs past their lease go back to the queue once, then fail.
+
+    Returns the jobs that failed now: their users were told "sent"."""
     now = time.time() if now is None else now
     stale = {"state": "working", "lease_until": {"$lt": now}}
-    await jobs.update_many(
+    failed = []
+    while job := await jobs.find_one_and_update(
         {**stale, "attempts": {"$gte": MAX_ATTEMPTS}},
         {"$set": {"state": "failed", "error": "lease_expired", "finished_at": now}},
-    )
+        return_document=ReturnDocument.AFTER,
+    ):
+        failed.append(job)
     await jobs.update_many(
         {**stale, "attempts": {"$lt": MAX_ATTEMPTS}},
         {"$set": {"state": "queued"}, "$unset": {"lease_token": "", "lease_until": ""}},
     )
+    return failed
 
 
 async def _set_state(jobs, job, state: str, error: str | None = None) -> bool:
@@ -199,7 +205,10 @@ async def _deliver_batch(client, jobs, job, config: dict) -> None:
             logger.warning("webapp_send_failed job=%s error_type=%s", job["_id"], type(exc).__name__)
             ok, error = False, f"send_error:{type(exc).__name__}"
         if not ok:
-            reason = "A file is no longer available. " if error == "file_missing" else ""
+            # A file that cannot be read during a database outage is not gone.
+            down = error == "file_missing" and getattr(db, "unavailable_shards", list)()
+            reason = "A file is not reachable right now. " if down else (
+                "A file is no longer available. " if error == "file_missing" else "")
             await _notify(
                 client,
                 user_id,
@@ -309,8 +318,13 @@ async def run_webapp_worker(client) -> None:
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             if time.time() - last_requeue >= REQUEUE_CHECK_SECONDS:
-                await requeue_stale(jobs)
                 last_requeue = time.time()
+                for job in await requeue_stale(jobs):
+                    await _notify(
+                        client,
+                        int(job["user_id"]),
+                        "⚠️ Your files were interrupted and may not all have arrived — tap Send again.",
+                    )
             await slots.acquire()
             try:
                 job = await claim_job(jobs)

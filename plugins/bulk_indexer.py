@@ -199,6 +199,8 @@ async def run_indexer(
                 logger.warning("Indexer lease lost for channel %s; worker exiting", chat_id)
                 return
             if state == "stopped":
+                # Released before the status edit: a failed edit must not lose the stop.
+                await db.release_index_task(chat_id, lock_token, "stopped")
                 await _edit_live_status(chat_id, "stopped")
                 _spawn_index_log(
                     send_smart_log(
@@ -212,11 +214,10 @@ async def run_indexer(
                     chat_id,
                     "stopped",
                 )
-                await db.release_index_task(chat_id, lock_token, "stopped")
                 return
             if state == "paused":
-                await _edit_live_status(chat_id, "paused")
                 await db.release_index_task(chat_id, lock_token, "paused")
+                await _edit_live_status(chat_id, "paused")
                 return
 
             if not await db.renew_index_task(chat_id, lock_token):
@@ -455,6 +456,7 @@ async def run_indexer_worker(client: Client):
             )
             await db.release_index_task(chat_id, lock_token, "queued")
             logger.error("Indexer job requeued reference=%s", reference)
+            await asyncio.sleep(5)
 
 
 # --- UI HANDLERS & COMMANDS ---
@@ -621,6 +623,11 @@ async def reset_and_index(client: Client, callback: CallbackQuery):
     if conflict := await _other_mode_active(chat_id, INDEX_MODE):
         await answer_callback_safely(callback, "A rebind is active", show_alert=True)
         return await callback.message.edit_text(conflict)
+    if await db.get_index_task(chat_id) == "running":
+        # The running batch would write its checkpoint back over the reset.
+        return await answer_callback_safely(
+            callback, "This channel is being indexed. Stop it first.", show_alert=True
+        )
     await answer_callback_safely(callback, "🔄 Resetting progress…")
     await db.clear_index_progress(chat_id)
     status_msg = await callback.message.edit_text("⏳ **Progress reset. Starting from message 1...**")

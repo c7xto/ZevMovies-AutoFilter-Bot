@@ -1,5 +1,6 @@
 import os
 import re
+from functools import lru_cache
 import time
 import secrets
 import asyncio
@@ -17,7 +18,7 @@ from pyrogram.errors import (
     MediaInvalid,
 )
 from pyrogram import Client, filters
-from pyrogram.enums import ButtonStyle, ParseMode
+from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 from pyrogram.types import Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery
 from pyrogram.types import InlineKeyboardMarkup as _RawKeyboardMarkup
 from plugins.mobile_ui import (
@@ -87,8 +88,10 @@ async def send_smart_log(client, text, reply_markup=None, parse_mode=None):
                 reply_markup=reply_markup,
                 **options,
             )
-    except Exception:
-        pass
+        else:
+            logger.warning("Log message not sent: no log channel is set")
+    except Exception as error:
+        logger.warning("Log message not sent: %s", type(error).__name__)
 
 
 # Filler is only stripped as a leading run that contains a clear request word
@@ -125,6 +128,7 @@ _LANG_RES = [(language, _attribute_regex(language)) for language in LANGUAGES]
 _QUAL_RES = [(quality, _attribute_regex(quality)) for quality in QUALITIES]
 
 
+@lru_cache(maxsize=8192)  # every tap on a result list reads up to 300 names again
 def extract_attributes(filename):
     normalized = re.sub(r"[._\-–—]+", " ", filename)
     lang = next((l for l, pat in _LANG_RES if pat.search(normalized)), "Other")
@@ -258,6 +262,7 @@ def _is_metadata_word(tok: str) -> bool:
     return bool(_TECH_TOKEN_RE.fullmatch(low))
 
 
+@lru_cache(maxsize=8192)
 def _display_title(filename: str) -> tuple:
     """Derives a clean display title + year from a raw indexed filename, for
     presentation only (button labels / delivered-file captions) — never
@@ -438,6 +443,7 @@ _EPISODE_TAG_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=8192)
 def _series_identity(filename: str) -> tuple[str, str]:
     """Extract only the series name and SxxExx marker.
 
@@ -739,8 +745,8 @@ def _build_caption(config, file_data, delete_minutes, bot_username):
                 username=bot_username,
                 delete_minutes=delete_minutes,
             )
-        except (KeyError, ValueError):
-            pass
+        except Exception as error:  # an admin's typo must not stop every delivery
+            logger.warning("Caption template ignored: %s", type(error).__name__)
 
     f_lang, _ = extract_attributes(raw_filename)
     shown_name = _VIDEO_EXT_TAIL_RE.sub("", _clean_file_name(raw_filename)) or raw_filename
@@ -1748,6 +1754,11 @@ async def start_episode_batch(client, chat_id, user_id: int, session_id: str, co
         await client.send_message(chat_id, "📦 Episodes are already being sent. Please wait.")
 
 
+def _in_group(callback) -> bool:
+    """Files go to private chats only; callback data can be made up by a client."""
+    return getattr(callback.message.chat, "type", None) in (ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL)
+
+
 @Client.on_callback_query(filters.regex(r"^sendall#"))
 async def send_all_episodes(client: Client, callback: CallbackQuery):
     """sendall#<session>[#<count>]: one force-join check, then the whole season."""
@@ -1763,6 +1774,8 @@ async def send_all_episodes(client: Client, callback: CallbackQuery):
     parts = callback.data.split("#")
     count = parts[2] if len(parts) > 2 and parts[2].isdigit() else None
     await answer_callback_safely(callback, ui_text.send_all_toast(count))
+    if _in_group(callback):
+        return
     if not (await enforce_user_action(callback, "file_delivery")).allowed:
         return
     session_id = parts[1] if len(parts) > 1 else ""
@@ -1778,6 +1791,7 @@ async def send_all_episodes(client: Client, callback: CallbackQuery):
             return
         # After joining, req_fsub sends the whole batch for this id (<= 64 bytes as callback data).
         if not await check_verification_gates(client, callback, f"sendall_{session_id}"):
+            await local_state.delete("sendall", user_id)  # nothing was sent: no waiting time
             return
         access = await enforce_user_action(callback, "file_delivery")
         if not access.allowed:
@@ -1795,6 +1809,8 @@ async def send_movie_file(client: Client, callback: CallbackQuery):
     # Absolute first awaitable: release Telegram's callback spinner (with the
     # toast) before policy, MongoDB, verification, or delivery work begins.
     await answer_callback_safely(callback, ui_text.TOAST_SENDING_FILE)
+    if _in_group(callback):
+        return
     if not (await enforce_user_action(callback, "file_delivery")).allowed:
         return
     # sendfile#<file>[#<session>]; buttons from before sessions were added

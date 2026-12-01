@@ -805,7 +805,7 @@ class Database(
         worker_semaphore = self._catalog_worker_semaphore
         await worker_semaphore.acquire()
         self._catalog_building = True
-        titles = set(_SEARCH_TITLE_CATALOG[:MAX_SEARCH_CATALOG_TITLES])
+        titles = set()  # not the old list: at its limit no new title would ever fit
         scanned = 0
         started = time.monotonic()
         logger.info("🔤 Building fuzzy-search title catalog in background...")
@@ -816,7 +816,8 @@ class Database(
                 cluster_count = 0
                 name_batch = []
                 try:
-                    cursor = collection.find({}, {"file_name": 1, "_id": 0}).batch_size(2000)
+                    # Newest first: when the limit is reached, new films are in.
+                    cursor = collection.find({}, {"file_name": 1, "_id": 0}).sort("_id", -1).batch_size(2000)
                     async for file_doc in cursor:
                         name_batch.append(file_doc.get("file_name", ""))
                         cluster_count += 1
@@ -1280,6 +1281,8 @@ class Database(
                     "Config refresh failed; using last valid snapshot error_type=%s",
                     type(exc).__name__,
                 )
+                _config_cache = _last_valid_config
+                _config_cache_ts = now - _CONFIG_TTL + 5  # ask again in 5 s, not on every call
                 return _last_valid_config
             raise
         if not config:
@@ -1619,18 +1622,24 @@ class Database(
         if self.main_db is None:
             return
         requests_col = self.main_db["pending_requests"]
-        clean = re.sub(r"[^a-zA-Z0-9 ]", " ", file_name)
-        words = [w for w in clean.split() if len(w) >= 5 and not w.isdigit()]
-        if not words:
+        title = primary_search_identity(file_name)
+        if not title:
             return
-        conditions = [{"movie_name": {"$regex": word[:5], "$options": "i"}} for word in words[:3]]
-        cursor = (
-            requests_col.find({"$or": conditions})
-            .limit(max(1, min(int(max_matches), MAX_REQUEST_MATCHES_PER_JOB)))
-            .batch_size(max(1, min(int(page_size), 50)))
-        )
+        file_years = set(re.findall(r"\b(?:19|20)\d{2}\b", normalize_file_name(file_name)))
+        # The first word only narrows the read; the whole title decides.
+        cursor = requests_col.find(
+            {"movie_name": {"$regex": re.escape(title.split()[0]), "$options": "i"}}
+        ).batch_size(max(1, min(int(page_size), 50)))
+        left = max(1, min(int(max_matches), MAX_REQUEST_MATCHES_PER_JOB))
         async for doc in cursor:
-            yield {"user_id": doc["user_id"], "movie_name": doc["original_name"]}
+            wanted = doc.get("original_name") or doc.get("movie_name") or ""
+            years = set(re.findall(r"\b(?:19|20)\d{2}\b", wanted))
+            if _fuzzy_query_identity(wanted) != title or (years and file_years and not years & file_years):
+                continue
+            yield {"user_id": doc["user_id"], "movie_name": wanted}
+            left -= 1
+            if not left:
+                return
 
     async def find_matching_requests(self, file_name, limit=MAX_REQUEST_MATCHES_PER_JOB):
         """Compatibility wrapper with a hard cap; prefer the streaming iterator."""
@@ -1684,7 +1693,6 @@ class Database(
                     "last_started_at": now,
                 },
                 "$min": {"started_at": now},
-                "$unset": {"control_requested": ""},
             },
             sort=[("due_at", 1)],
             return_document=ReturnDocument.AFTER,

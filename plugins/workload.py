@@ -201,6 +201,8 @@ async def delivery_guard(user_id: int, file_obj_id: str, repository=None):
         owner = await repository.acquire_action_lease(
             "file_delivery", lease_key, DELIVERY_LEASE_SECONDS
         )
+        if owner is False:
+            raise WorkloadRejected("The service is busy right now. Please try again in a minute.")
         if owner is None:
             _metrics["delivery_duplicate_rejections"] += 1
             logger.warning(

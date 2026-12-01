@@ -99,14 +99,13 @@ class TwoStageCacheTests(unittest.TestCase):
             )
         self.assertEqual(fake_db.marked, [42])
 
-    def test_cached_pass_skips_telegram_membership_checks(self):
+    def test_an_old_pass_does_not_override_the_gates_own_interval(self):
         fake_db = FakeGateDatabase(VerificationResult.allow("two_stage_cached"))
         evaluation, membership = self.evaluate(
-            fake_db, VerificationResult.deny("must_not_be_called")
+            fake_db, VerificationResult.deny("not_joined")
         )
-        self.assertEqual(evaluation.result.status, VerificationStatus.PASS)
-        self.assertEqual(evaluation.passed_due_gates, frozenset())
-        membership.assert_not_awaited()
+        self.assertEqual(evaluation.result.status, VerificationStatus.DENY)
+        self.assertEqual(membership.await_count, 2)
 
     def test_cache_expiry_becomes_due(self):
         database = Database.__new__(Database)
