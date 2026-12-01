@@ -184,6 +184,7 @@ python run.py
 | `BOT_TOKEN` | ✅ | Bot token from @BotFather |
 | `ADMIN_ID` | ✅ | Comma-separated numeric user IDs allowed to use admin commands |
 | `BOT_NAME` | | Name shown in messages and buttons (default `Zev Movies`) |
+| `CONTACT_LINK` | | Your @username or a link for the ✉️ Contact button (default: the author, `@meencurry`). Set it to yours |
 | `SESSION_WORKDIR` | | Folder for session, lock and readiness files (default `runtime`) |
 | `DATABASE_URI` | ✅ | Primary MongoDB movie cluster |
 | `DATABASE_URI_2` … `_5` | | Extra movie clusters; new files go to the first with free space |
@@ -402,6 +403,12 @@ Built by the **Zev Movies** project. The home screen shows a permanent
 It is intentionally always on and not exposed in the admin panel. If you deploy
 this bot, please leave it in place as credit to the author — you are of course
 free to add your own channels and buttons alongside it.
+
+## ✉️ Contact
+
+Questions, bugs or ideas: [@meencurry](https://t.me/meencurry) on Telegram, or the
+[Zev Movies channel](https://t.me/zevmoviesupdates). When you run your own copy, set
+`BOT_NAME` and `CONTACT_LINK` so your users reach you.
 
 ## 📜 License
 

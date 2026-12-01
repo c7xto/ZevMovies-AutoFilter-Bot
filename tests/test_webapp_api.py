@@ -820,6 +820,17 @@ async def test_db_store_reads_bot_username_from_config():
     assert await srv.DbStore(_Db()).bot_username() == "MovieHubBot"
 
 
+async def test_page_shows_the_configured_name(monkeypatch):
+    monkeypatch.setenv("BOT_NAME", "My <Cinema> Club")
+    client = await _client(FakeStore())
+    try:
+        page = await (await client.get("/")).text()
+        assert "<title>My &lt;Cinema&gt; Club</title>" in page and "MY <b>" in page
+        assert "Zev" not in page and "ZEV" not in page and "<Cinema>" not in page
+    finally:
+        await client.close()
+
+
 def test_page_survives_a_blocked_telegram_sdk():
     html = (srv.STATIC_DIR / "index.html").read_text(encoding="utf-8")
     sdk = next(line for line in html.splitlines() if "telegram-web-app.js" in line and "<script" in line)

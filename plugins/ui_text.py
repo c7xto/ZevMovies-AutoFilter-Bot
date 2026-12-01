@@ -13,6 +13,15 @@ import unicodedata
 
 BRAND = os.getenv("BOT_NAME", "").strip() or "Zev Movies"
 
+
+def contact_url(value: str) -> str:
+    """A @username or a full link, as a button URL."""
+    return value if value.startswith("http") else "https://t.me/" + value.lstrip("@")
+
+
+# Change it in your .env so people reach you and not the author.
+CONTACT_URL = contact_url(os.getenv("CONTACT_LINK", "").strip() or "https://t.me/meencurry")
+
 # ── Fancy fonts ───────────────────────────────────────────────────────────
 _BOLD_UPPER, _BOLD_LOWER, _BOLD_DIGIT = 0x1D5D4, 0x1D5EE, 0x1D7EC
 _ITALIC_UPPER, _ITALIC_LOWER = 0x1D608, 0x1D622
@@ -183,6 +192,7 @@ SELECTED_MARK = "✓ "
 DOWNLOAD_NOW = "🎬 DOWNLOAD NOW 🔥"
 BTN_SEARCH_GUIDE = "🔎 How to search"
 BTN_REQUEST_GROUP = "💬 Request group"
+BTN_CONTACT = "✉️ Contact"
 BTN_NEW_RELEASES = "📢 New releases"
 BTN_MOVIE_HUB = f"🎬 {BRAND}"
 BTN_ADD_TO_GROUP = "➕ Add me to your group"

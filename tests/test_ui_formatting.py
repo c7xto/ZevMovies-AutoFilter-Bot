@@ -43,9 +43,14 @@ def test_home_screen_uses_live_count_and_clean_button_order():
     assert [[button.text for button in row] for row in markup.inline_keyboard] == [
         [u.BTN_SEARCH_GUIDE, "🌐 മലയാളം"],
         [u.BTN_NEW_RELEASES, u.BTN_REQUEST_GROUP],
-        [CREDIT_CHANNEL_LABEL],
+        [CREDIT_CHANNEL_LABEL, u.BTN_CONTACT],
         [u.BTN_ADD_TO_GROUP],
     ]
+
+
+def test_contact_takes_a_username_or_a_link():
+    assert u.contact_url("@somebody") == u.contact_url("somebody") == "https://t.me/somebody"
+    assert u.contact_url("https://example.com/me") == "https://example.com/me"
 
 
 def test_display_title_removes_release_name_noise():

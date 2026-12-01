@@ -118,6 +118,7 @@ from plugins.health_monitor import (
     run_deletion_worker,
 )
 from plugins.task_supervisor import keep_running, supervisor
+from plugins.ui_text import BRAND
 from tmdb import close_tmdb_client, start_tmdb_client
 
 # Suppress noisy third-party logs
@@ -278,7 +279,7 @@ class AutoFilterBot(Client):
             **kwargs,
         )
         me = await self.get_me()
-        logger.info("🚀 started as @%s", me.username)
+        logger.info("🚀 %s started as @%s", BRAND, me.username)
         await start_tmdb_client()
 
         logger.info("✅ Bot fully ready.")

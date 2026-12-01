@@ -118,10 +118,10 @@ const movieHub = () => {
     else if (r.status >= 500 && !apiOk && !disabled(r.status, data)) diag('server_error', r.status);
     if (r.status === 401) {
       diag('auth_rejected', 401);
-      gate("Couldn't sign you in", "Close Zev Movies and open it again from the bot's 🎬 Movies button.");
+      gate("Couldn't sign you in", `Close ${document.title} and open it again from the bot's 🎬 Movies button.`);
     }
-    else if (r.status === 403) gate('Not available', "This account can't use Zev Movies right now.");
-    else if (disabled(r.status, data)) gate('Temporarily unavailable', 'Zev Movies is taking a short break. Please try again later.');
+    else if (r.status === 403) gate('Not available', `This account can't use ${document.title} right now.`);
+    else if (disabled(r.status, data)) gate('Temporarily unavailable', `${document.title} is taking a short break. Please try again later.`);
     else if (r.status === 429) {
       const s = data && data.retry_after;
       toast(s ? `Slow down · try again in ${Math.ceil(s)}s` : 'Slow down');

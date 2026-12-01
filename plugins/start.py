@@ -186,7 +186,10 @@ def _build_start_ui(
     if discovery_row:
         buttons.append(discovery_row)
     # Permanent author credit (not configurable); always shown.
-    buttons.append([InlineKeyboardButton(CREDIT_CHANNEL_LABEL, url=CREDIT_CHANNEL_URL)])
+    buttons.append([
+        InlineKeyboardButton(CREDIT_CHANNEL_LABEL, url=CREDIT_CHANNEL_URL),
+        InlineKeyboardButton(ui_text.BTN_CONTACT, url=ui_text.CONTACT_URL),
+    ])
     if webapp_url:
         buttons.append([InlineKeyboardButton(BTN_BROWSE_MOVIES, callback_data=WEBAPP_OPEN_CALLBACK)])
     buttons.append(

@@ -20,6 +20,7 @@ import re
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from urllib.parse import parse_qsl
 
@@ -934,8 +935,11 @@ async def diag(request):
 
 
 async def index(request):
-    """index.html with the bot's username for the "open the bot" link (when known)."""
+    """index.html with the bot's name, and its username for the "open the bot" link (when known)."""
     html = await asyncio.to_thread((STATIC_DIR / "index.html").read_text, encoding="utf-8")
+    name = os.getenv("BOT_NAME", "").strip() or "Zev Movies"
+    first, _, rest = (escape(word) for word in name.upper().partition(" "))
+    html = html.replace("ZEV <b>MOVIES</b>", f"{first} <b>{rest}</b>").replace("Zev Movies", escape(name))
     username = ""
     get_username = getattr(request.app[STORE_KEY], "bot_username", None)
     if get_username is not None:
