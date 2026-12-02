@@ -26,7 +26,7 @@ from tmdb import release_metadata
 logger = logging.getLogger(__name__)
 
 # Files of one title arrive in a batch; people are told once, after it.
-REQUEST_NOTICE_DELAY_SECONDS = 180
+REQUEST_NOTICE_DELAY_SECONDS = 75
 
 
 def store():

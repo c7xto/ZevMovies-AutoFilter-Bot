@@ -470,8 +470,14 @@ async def handle_group_pagination(client: Client, callback: CallbackQuery):
     if not (await enforce_user_action(callback, "search_navigation", ack=False)).allowed:
         return
     parts = callback.data.split("#")
-    session_id = parts[1]
-    page = int(parts[2])
+    try:
+        session_id = parts[1]
+        page = int(parts[2])
+    except (IndexError, ValueError):
+        # A client can send arbitrary callback data; a malformed grppage#
+        # must not surface as an unhandled handler exception.
+        await answer_callback_safely(callback, "⚠️ Session expired. Search again.", show_alert=True)
+        return
 
     data = await db.get_search(session_id)
     if not data:

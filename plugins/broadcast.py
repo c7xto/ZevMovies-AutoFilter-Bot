@@ -620,7 +620,8 @@ async def bc_confirm(client: Client, callback: CallbackQuery):
 @Client.on_callback_query(filters.regex(r"^bc_cancel$") & filters.user(ADMIN_ID))
 async def bc_cancel(client: Client, callback: CallbackQuery):
     await answer_callback_safely(callback, "Broadcast cancelled")
-    await local_state.delete("broadcast-preview", callback.message.chat.id)
+    # Same per-preview key bc_confirm uses; the old chat-id key never matched.
+    await local_state.delete("broadcast-preview", f"{callback.message.chat.id}:{callback.message.id}")
     await callback.message.edit_text("✕ **Broadcast cancelled.**")
 
 
