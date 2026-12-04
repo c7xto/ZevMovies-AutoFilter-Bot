@@ -424,6 +424,9 @@ def test_search_title_and_fallback_rules():
     assert release_search_title("Johnny English") == "Johnny English"
     assert fallback_metadata(parse_release("Some Show S01E02 Name.mkv"))["title"] == "Some Show"
     assert fallback_metadata(parse_release("qq signin.mkv")) is None
+    # Series fallback uses the file-name year as the season year; movies get none.
+    assert fallback_metadata(parse_release("Some Show 2026 S04E01.mkv"))["season_year"] == "2026"
+    assert fallback_metadata(parse_release("Some Film 2026 1080p.mkv"))["season_year"] == ""
 
 
 async def test_mongo_stale_claim_cannot_send(mongo_store):

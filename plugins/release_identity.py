@@ -39,6 +39,9 @@ def fallback_metadata(parsed):
         "kind": parsed["kind"],
         "title": parsed["title"],
         "year": parsed["year"],
+        # No TMDB season here, so the file-name year stands in as the season year
+        # for series; lets a still-airing season still count as a current release.
+        "season_year": parsed["year"] if parsed["kind"] == "tv" else "",
         "poster": None,
         "overview": "",
         "genres": [],
