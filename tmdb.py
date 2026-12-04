@@ -211,6 +211,9 @@ async def release_metadata(parsed, *, confirmed_id=None):
     result = {"id": int(confirmed_id), "kind": kind,
             "title": detail.get("title") or detail.get("name"),
             "year": (detail.get("release_date") or detail.get("first_air_date") or "")[:4],
+            # Season air year for series (empty for movies). Lets the WhatsApp
+            # update feed treat a new season of an old show as a current release.
+            "season_year": (season_data.get("air_date") or "")[:4],
             "poster": f"https://image.tmdb.org/t/p/w500{poster}" if poster else None,
             "overview": season_data.get("overview") or detail.get("overview", ""),
             "genres": [genre["name"] for genre in detail.get("genres", [])],

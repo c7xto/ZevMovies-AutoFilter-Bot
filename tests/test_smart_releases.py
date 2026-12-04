@@ -574,13 +574,16 @@ async def test_tmdb_season_poster_and_unknown_episode_rejected(monkeypatch):
         [
             {"results": [{"id": 10, "name": "Life", "first_air_date": "2020-01-01"}]},
             {"id": 10, "name": "Life", "first_air_date": "2020-01-01"},
-            {"poster_path": "/season.jpg", "overview": "Season story", "episodes": [{"episode_number": 1}]},
+            {"poster_path": "/season.jpg", "overview": "Season story", "air_date": "2026-03-01", "episodes": [{"episode_number": 1}]},
         ]
     )
     monkeypatch.setattr(tmdb, "start_tmdb_client", AsyncMock(return_value=session))
     result = await tmdb.release_metadata(parse_release("Life 2026 S02E01.mkv"))
     assert result["poster"].endswith("/season.jpg")
     assert result["year"] == "2020"
+    # A new season of an old show carries the SEASON's air year, so the WhatsApp
+    # update feed can treat it as a current release even though the show is 2020.
+    assert result["season_year"] == "2026"
     assert session.calls[0][0].endswith("/search/tv")
     assert "year" not in session.calls[0][1]["params"]
     assert session.calls[-1][0].endswith("/tv/10/season/2")
@@ -620,6 +623,7 @@ async def test_film_dated_a_year_off_matches_its_exact_title_only(monkeypatch):
     monkeypatch.setattr(tmdb, "start_tmdb_client", AsyncMock(return_value=SimpleNamespace(get=get)))
     found = await tmdb.release_metadata(parse_release("Salaam e Ishq 2006 720p.mkv"))
     assert found and found["id"] == 25869
+    assert found["season_year"] == ""  # movies carry no season year
     tmdb._cache.clear()  # a longer title is not accepted a year off
     rows["2007"] = rows["2007"][1:]
     assert await tmdb.release_metadata(parse_release("Salaam e Ishq 2006 720p.mkv")) is None
