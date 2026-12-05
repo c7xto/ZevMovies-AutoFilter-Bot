@@ -108,6 +108,28 @@ It runs on free tiers (MongoDB Atlas M0, optional TMDB key), updates itself from
 
 Interface in English and Malayalam. The bot name is configurable with `BOT_NAME`.
 
+## 🆕 New features: quick guide
+
+**🔔 "Tell me when it arrives"**
+- If a search finds nothing, the bot remembers who searched (the last 50 people, for 90 days).
+- When that title is uploaded to one of your source channels, each of them gets one private message with the qualities, the sizes and a **🔍 Get it** button. Files added by the bulk indexer don't send this message.
+- Nobody has to type `/request`. People who did request it get the request notice instead, not both.
+
+**👥 Groups**
+1. Add the bot to your group and make it an admin.
+2. It stays quiet while people chat. To search, mention it: `@YourBot Leo 2023`.
+3. A group admin sends `/settings` in the group to change:
+   - **Search**: only when mentioned, or every message
+   - **Welcome message** on or off
+   - **Delete join and leave notices**
+   - **Delete chat words** (hi, ok), in every-message mode only
+   - **Delete results after** a set time
+   - **Group join channel**: people searching from this group must also join your channel before they get a file. Reply with the channel's @username or ID. You and the bot must both be admins there.
+
+**🎬 Browse movies**
+- When the mini app is turned on (see [Mini app](#-mini-app)), the private-chat home screen has a **🎬 Browse movies** button that opens it in one tap.
+- The mini app shows your `BOT_NAME`. The home screen's **✉️ Contact** button goes to `CONTACT_LINK`.
+
 ## 📸 Screenshots
 
 <table>
